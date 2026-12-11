@@ -35,9 +35,17 @@ enum Action {
     /// Refresh cached repositories without changing installations.
     Sync { name: Option<String> },
     /// List available skills; optionally search all of SKILL.md.
-    Search { query: Vec<String> },
+    Search {
+        #[arg(long)]
+        show_hidden: bool,
+        query: Vec<String>,
+    },
     /// List the paths where a skill is currently installed.
     Locations { id: String },
+    /// Hide a skill from browsing without affecting installations.
+    Hide { id: String },
+    /// Show a previously hidden skill in browsing again.
+    Unhide { id: String },
     /// List installed skills and show local and cached upstream changes.
     Status,
     /// Copy an available skill into this project.
@@ -111,10 +119,14 @@ fn run() -> Result<()> {
             }
             println!("Repository cache is up to date (installed skills were not changed)");
         }
-        Action::Search { query } => {
+        Action::Search { show_hidden, query } => {
             let catalog = open_catalog(&manager)?;
             let query = query.join(" ").to_lowercase();
-            for skill in catalog.skills {
+            for skill in catalog
+                .skills
+                .into_iter()
+                .filter(|skill| show_hidden || !skill.hidden)
+            {
                 let id = skill.pin.source.id();
                 if matches(
                     &searchable(&[&id, &skill.pin.source.url, &skill.text]),
@@ -129,6 +141,13 @@ fn run() -> Result<()> {
             for path in catalog.by_id(&id)?.installations.values().flatten() {
                 println!("{}", tui::safe(&path.to_string_lossy()));
             }
+        }
+        ref action @ (Action::Hide { ref id } | Action::Unhide { ref id }) => {
+            let catalog = open_catalog(&manager)?;
+            let hidden = matches!(action, Action::Hide { .. });
+            manager.set_hidden(catalog.by_id(id)?, hidden)?;
+            let verb = if hidden { "Hidden" } else { "Unhidden" };
+            println!("{verb} {}", tui::safe(id));
         }
         Action::Status => {
             let catalog = open_catalog(&manager)?;

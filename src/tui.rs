@@ -40,6 +40,7 @@ struct App {
     catalog: Catalog,
     installed: Vec<Installed>,
     view: View,
+    show_hidden: bool,
     rows: Vec<Row>,
     visible: Vec<usize>,
     state: ListState,
@@ -62,6 +63,7 @@ pub fn run(manager: Manager) -> Result<()> {
         catalog,
         installed,
         view: View::Available,
+        show_hidden: false,
         rows: vec![],
         visible: vec![],
         state: ListState::default(),
@@ -133,7 +135,8 @@ impl App {
                     let index = searchable(&[&title, &skill.pin.source.url, &skill.text]);
                     Row {
                         title: format!(
-                            "{}  [{} projects]",
+                            "{}{}  [{} projects]",
+                            if skill.hidden { "[hidden] " } else { "" },
                             safe(&title),
                             skill.installations.len()
                         ),
@@ -182,6 +185,9 @@ impl App {
             .rows
             .iter()
             .enumerate()
+            .filter(|(i, _)| {
+                self.view != View::Available || self.show_hidden || !self.catalog.skills[*i].hidden
+            })
             .filter_map(|(i, row)| matches(&row.index, &query).then_some(i))
             .collect();
         self.state = ListState::default().with_selected((!self.visible.is_empty()).then_some(0));
@@ -333,6 +339,25 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('H') if self.view == View::Available => {
+                self.show_hidden = !self.show_hidden;
+                self.filter();
+            }
+            KeyCode::Char('h') if self.view == View::Available && self.pending.is_none() => {
+                if let Some(i) = self.selected() {
+                    let skill = &self.catalog.skills[i];
+                    let hidden = !skill.hidden;
+                    let result = self.manager.set_hidden(skill, hidden).map(|()| {
+                        let id = skill.pin.source.id();
+                        if hidden {
+                            format!("Hidden {id}; press H to include hidden skills")
+                        } else {
+                            format!("Unhidden {id}")
+                        }
+                    });
+                    self.report(result);
+                }
+            }
             KeyCode::Char('i') if self.view == View::Available && self.pending.is_none() => {
                 if let Some(i) = self.selected() {
                     let result = self
@@ -398,8 +423,14 @@ impl App {
         let [list_area, detail_area] =
             Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
                 .areas(body);
+        let available = self
+            .catalog
+            .skills
+            .iter()
+            .filter(|skill| self.show_hidden || !skill.hidden)
+            .count();
         let tabs = Tabs::new([
-            format!("Available ({})", self.catalog.skills.len()),
+            format!("Available ({available})"),
             format!("Installed ({})", self.installed.len()),
             format!("Repositories ({})", self.catalog.repos.len()),
         ])
@@ -459,7 +490,8 @@ impl App {
         };
         frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: true }), message);
         let action = match self.view {
-            View::Available => "i install",
+            View::Available if self.show_hidden => "i install · h hide/unhide · H exclude hidden",
+            View::Available => "i install · h hide · H show hidden",
             View::Installed => "u update · d uninstall",
             View::Repositories => "a add · d remove",
         };

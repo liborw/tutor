@@ -23,6 +23,7 @@ By default, the current directory is the project. Use `--project PATH` to manage
 | `↑` / `↓`, `PgUp` / `PgDn` | Select a row; scroll its preview |
 | `/` | Search as you type; `Enter` keeps the filter, `Esc` clears it |
 | `i` / `u` | Install the selected Available skill / update the selected Installed skill |
+| `h` / `H` (Available) | Hide or unhide the selected skill / toggle whether hidden skills are shown |
 | `d` (Installed) | Uninstall the selected tracked skill; press `y` to confirm or `Esc` to cancel |
 | `a` / `d` (Repositories) | Register a repository (`name URL-or-path`) / unregister the selected repository |
 | `s` | Sync all registered repository caches in the background |
@@ -31,11 +32,13 @@ By default, the current directory is the project. Use `--project PATH` to manage
 
 Search is case-insensitive, and all whitespace-separated terms must appear somewhere in the row's searchable text. For skills this includes the full `SKILL.md`. The TUI indexes that text in memory so typing does not rescan files or contact Git.
 
-## Installation popularity
+## Popularity and hidden skills
 
 The Available tab and `tutor search` rank skills by how many distinct tracked projects have them installed, with ties sorted by skill ID. The Available preview shows the installation directories; `tutor locations ID` prints them on the command line. Multiple copies in one project count as one project. This measures installations, not how often an agent invokes a skill.
 
-Projects are registered when you install a skill or open a project with an existing lock file. Tutor checks those projects' lock files and installation directories on reload, so missing and uninstalled copies no longer count. Project paths are stored in `library.json` in your data directory, not in the project lock file.
+Projects are registered when you install a skill or open a project with an existing lock file. Tutor checks those projects' lock files and installation directories on reload, so missing and uninstalled copies no longer count. Project paths and hidden-skill preferences are stored in `library.json` in your data directory, not in the project lock file.
+
+Hiding a skill removes it from Available and normal search across projects that share the data directory. It does not uninstall it, block updates, or prevent an explicit install by ID. Press `H` to show hidden skills, then `h` on a hidden skill to restore it. The CLI equivalents are `tutor hide ID`, `tutor search --show-hidden`, and `tutor unhide ID`.
 
 ## Installs and change detection
 

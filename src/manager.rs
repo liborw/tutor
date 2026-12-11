@@ -42,6 +42,7 @@ type Installations = BTreeMap<PathBuf, Vec<PathBuf>>;
 pub struct Skill {
     pub pin: Pin,
     pub text: String,
+    pub hidden: bool,
     pub installations: Installations,
     directory: PathBuf,
 }
@@ -178,6 +179,7 @@ impl Manager {
                             path: package::source_path(&root, directory)?,
                         };
                         Ok(Skill {
+                            hidden: library.hidden.contains(&source),
                             installations: installations.remove(&source).unwrap_or_default(),
                             pin: Pin {
                                 source,
@@ -204,6 +206,10 @@ impl Manager {
                 .cmp(&(Reverse(b.installations.len()), &b.pin.source))
         });
         Ok(catalog)
+    }
+
+    pub fn set_hidden(&self, skill: &Skill, hidden: bool) -> Result<()> {
+        Library::set_hidden(&self.data, &skill.pin.source, hidden)
     }
 
     pub fn sync(&self, name: Option<&str>) -> Result<Vec<String>> {

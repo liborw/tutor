@@ -236,6 +236,43 @@ fn ranks_by_distinct_projects_and_lists_live_installation_paths() {
     assert_eq!(f.run(&["locations", "test:zulu"]).lines().count(), 1);
 }
 
+#[test]
+fn hidden_skills_stay_installed_and_can_still_be_updated() {
+    let f = Fixture::new();
+    let manifest = f.repo.join("example/SKILL.md");
+    write(&manifest, "Searchable text");
+    write(f.repo.join("other/SKILL.md"), "Visible skill");
+    f.commit();
+    f.register();
+    f.run(&["install", "test:example"]);
+    // Existing projects are picked up when opened, even without a registry file.
+    fs::remove_file(f.root.path().join("cache/library.json")).unwrap();
+    f.run(&["status"]);
+    let other = f.root.path().join("other-project");
+    fs::create_dir(&other).unwrap();
+    let locations = successful(f.cli_in(&other, &["locations", "test:example"]));
+    assert_eq!(locations.lines().count(), 1);
+
+    successful(f.cli_in(&other, &["hide", "test:example"]));
+    assert_eq!(f.run(&["search"]), "test:other\n");
+    assert_eq!(
+        f.run(&["search", "--show-hidden", "searchable"]),
+        "test:example\n"
+    );
+    assert!(f.run(&["status"]).contains("clean · upstream unchanged"));
+
+    write(&manifest, "Updated text");
+    f.commit();
+    f.run(&["sync"]);
+    assert_eq!(f.run(&["search"]), "test:other\n");
+    assert!(f.run(&["status"]).contains("upstream changed"));
+    f.run(&["update", "example"]);
+    let installed = f.project.join(".agents/skills/example/SKILL.md");
+    assert_eq!(fs::read_to_string(installed).unwrap(), "Updated text");
+    f.run(&["unhide", "test:example"]);
+    assert_eq!(f.run(&["search", "updated"]), "test:example\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn rejects_symlinked_install_paths_and_detects_added_links() {

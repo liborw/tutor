@@ -1,4 +1,7 @@
-use crate::sources::{load_json, save_json};
+use crate::{
+    manager::Origin,
+    sources::{load_json, save_json},
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +14,7 @@ use std::{
 #[serde(default)]
 pub struct Library {
     pub projects: BTreeSet<PathBuf>,
+    pub hidden: BTreeSet<Origin>,
 }
 
 impl Library {
@@ -23,6 +27,16 @@ impl Library {
             Self::change(data, |library| library.projects.insert(project.to_owned()))?;
         }
         Ok(())
+    }
+
+    pub fn set_hidden(data: &Path, source: &Origin, hidden: bool) -> Result<()> {
+        Self::change(data, |library| {
+            if hidden {
+                library.hidden.insert(source.clone())
+            } else {
+                library.hidden.remove(source)
+            }
+        })
     }
 
     fn change(data: &Path, update: impl FnOnce(&mut Self) -> bool) -> Result<()> {
