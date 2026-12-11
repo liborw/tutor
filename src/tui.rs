@@ -3,11 +3,11 @@ use anyhow::{Result, ensure};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     DefaultTerminal, Frame,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     symbols::border,
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
 };
 use std::{
     io::{IsTerminal, stdin, stdout},
@@ -30,11 +30,21 @@ enum Input {
     Browse,
     Search,
     Add(String),
-    ConfirmRemove(String),
-    ConfirmUninstall {
-        names: Vec<String>,
-        selected: usize,
+    Confirm {
+        action: Confirmation,
+        yes: bool,
     },
+}
+
+impl Input {
+    fn confirm(action: Confirmation) -> Self {
+        Self::Confirm { action, yes: false }
+    }
+}
+
+enum Confirmation {
+    Remove(String),
+    Uninstall { names: Vec<String>, selected: usize },
 }
 
 enum RepoOperation {
@@ -283,33 +293,49 @@ impl App {
                 }
                 return true;
             }
-            Input::ConfirmRemove(name) => {
-                if key.code == KeyCode::Char('y') {
-                    let result = self
-                        .manager
-                        .sources
-                        .remove(name)
-                        .map(|()| format!("Removed {name}; installations were not changed"));
-                    self.report(result);
-                }
-                self.input = Input::Browse;
-                return true;
-            }
-            Input::ConfirmUninstall { names, selected } => {
-                match key.code {
-                    KeyCode::Up => *selected = selected.saturating_sub(1),
-                    KeyCode::Down => *selected = (*selected + 1).min(names.len() - 1),
-                    KeyCode::Char('y') => {
-                        let name = &names[*selected];
-                        let result = self
+            Input::Confirm { action, yes } => {
+                let decision = match key.code {
+                    KeyCode::Char('y') => Some(true),
+                    KeyCode::Esc | KeyCode::Char('n') => Some(false),
+                    KeyCode::Enter => Some(*yes),
+                    KeyCode::Left => {
+                        *yes = true;
+                        None
+                    }
+                    KeyCode::Right => {
+                        *yes = false;
+                        None
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        if let Confirmation::Uninstall { names, selected } = action {
+                            *selected = if key.code == KeyCode::Up {
+                                selected.saturating_sub(1)
+                            } else {
+                                (*selected + 1).min(names.len() - 1)
+                            };
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(confirmed) = decision {
+                    let result = confirmed.then(|| match action {
+                        Confirmation::Remove(name) => self
                             .manager
-                            .uninstall(name)
-                            .map(|()| format!("Uninstalled {name}"));
-                        self.input = Input::Browse;
+                            .sources
+                            .remove(name)
+                            .map(|()| format!("Removed {name}; installations were not changed")),
+                        Confirmation::Uninstall { names, selected } => {
+                            let name = &names[*selected];
+                            self.manager
+                                .uninstall(name)
+                                .map(|()| format!("Uninstalled {name}"))
+                        }
+                    });
+                    self.input = Input::Browse;
+                    if let Some(result) = result {
                         self.report(result);
                     }
-                    KeyCode::Esc | KeyCode::Char('n') => self.input = Input::Browse,
-                    _ => (),
                 }
                 return true;
             }
@@ -375,7 +401,8 @@ impl App {
             }
             KeyCode::Char('d') if self.view == View::Repositories && self.pending.is_none() => {
                 if let Some(i) = self.selected() {
-                    self.input = Input::ConfirmRemove(self.catalog.repos[i].name.clone());
+                    self.input =
+                        Input::confirm(Confirmation::Remove(self.catalog.repos[i].name.clone()));
                 }
             }
             KeyCode::Char('d') if self.view == View::Available && self.pending.is_none() => {
@@ -390,7 +417,7 @@ impl App {
                     if names.is_empty() {
                         self.message = format!("{} is not installed here", skill.pin.source.id());
                     } else {
-                        self.input = Input::ConfirmUninstall { names, selected: 0 };
+                        self.input = Input::confirm(Confirmation::Uninstall { names, selected: 0 });
                     }
                 }
             }
@@ -398,10 +425,10 @@ impl App {
                 if let Some(i) = self.selected() {
                     let skill = &self.installed[i];
                     if skill.pin.is_some() {
-                        self.input = Input::ConfirmUninstall {
+                        self.input = Input::confirm(Confirmation::Uninstall {
                             names: vec![skill.name.clone()],
                             selected: 0,
-                        };
+                        });
                     } else {
                         self.message = format!("'{}' is not tracked by tutor", skill.name);
                     }
@@ -512,27 +539,14 @@ impl App {
         );
         frame.render_widget(tabs, header);
         let input = match &self.input {
-            Input::Browse => format!("/ Search: {}", safe(&self.query)),
+            Input::Browse | Input::Confirm { .. } => {
+                format!("/ Search: {}", safe(&self.query))
+            }
             Input::Search => format!(
                 "/ Search: {}▏  (Enter: keep, Esc: clear)",
                 safe(&self.query)
             ),
             Input::Add(buffer) => format!("Add <name> <URL or Git path>: {}▏", safe(buffer)),
-            Input::ConfirmRemove(name) => {
-                format!("Unregister {name}? [y/N] Installed files will be kept.")
-            }
-            Input::ConfirmUninstall { names, selected } => {
-                let name = safe(&names[*selected]);
-                if names.len() > 1 {
-                    format!(
-                        "Uninstall {name}? [y/N] · ↑↓ choose copy ({}/{})",
-                        selected + 1,
-                        names.len()
-                    )
-                } else {
-                    format!("Uninstall {name}? [y/N]")
-                }
-            }
         };
         frame.render_widget(Paragraph::new(input), prompt);
         let list_block = Block::new()
@@ -616,6 +630,78 @@ impl App {
             ))
             .style(Style::new().fg(Color::White).bg(Color::DarkGray)),
             keys,
+        );
+        self.draw_confirmation(frame);
+    }
+
+    fn draw_confirmation(&self, frame: &mut Frame) {
+        let Input::Confirm { action, yes } = &self.input else {
+            return;
+        };
+        let (title, question, extra) = match action {
+            Confirmation::Uninstall { names, selected } => (
+                " Confirm uninstall ",
+                format!(
+                    "Really uninstall '{}' from this project?",
+                    safe(&names[*selected])
+                ),
+                if names.len() > 1 {
+                    format!("\n↑ Copy {} of {} ↓", selected + 1, names.len())
+                } else {
+                    String::new()
+                },
+            ),
+            Confirmation::Remove(name) => (
+                " Confirm unregister ",
+                format!("Really unregister '{}' from the library?", safe(name)),
+                "\nInstalled files will be kept.".into(),
+            ),
+        };
+        let screen = frame.area();
+        let width = screen.width.min(56);
+        if width < 3 || screen.height < 3 {
+            return;
+        }
+        let mut lines: Vec<_> = format!("{question}{extra}")
+            .lines()
+            .map(|line| Line::from(line.to_owned()))
+            .collect();
+        let button_style = |selected| {
+            if selected {
+                Style::new().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::new()
+            }
+        };
+        let hotkey = |style: Style| style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        let yes_style = button_style(*yes);
+        let no_style = button_style(!yes);
+        lines.extend([
+            Line::default(),
+            Line::from(vec![
+                Span::styled("[", yes_style),
+                Span::styled("y", hotkey(yes_style)),
+                Span::styled("es]", yes_style),
+                Span::raw("  "),
+                Span::styled("[", no_style),
+                Span::styled("n", hotkey(no_style)),
+                Span::styled("o]", no_style),
+            ]),
+        ]);
+        let dialog = Paragraph::new(lines).centered().wrap(Wrap { trim: true });
+        let height = (dialog.line_count(width - 2) + 2).min(usize::from(screen.height)) as u16;
+        let area = Rect::new(
+            screen.x + (screen.width - width) / 2,
+            screen.y + (screen.height - height) / 2,
+            width,
+            height,
+        );
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            dialog
+                .block(Block::bordered().title(title).border_style(Color::Yellow))
+                .style(Style::new().fg(Color::White).bg(Color::DarkGray)),
+            area,
         );
     }
 
@@ -795,7 +881,41 @@ mod tests {
 
         app.key(key(KeyCode::Char('d')));
         app.key(key(KeyCode::Down));
-        app.key(key(KeyCode::Char('y')));
+        app.key(key(KeyCode::Enter));
+        assert!(matches!(app.input, Input::Browse));
+        assert!(installs.join("second/SKILL.md").is_file());
+
+        app.key(key(KeyCode::Char('d')));
+        app.key(key(KeyCode::Down));
+        app.key(key(KeyCode::Left));
+        app.key(key(KeyCode::Right));
+        let mut terminal = Terminal::new(TestBackend::new(80, 20))?;
+        terminal.draw(|frame| app.draw(frame))?;
+        let buffer = terminal.backend().buffer();
+        let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        assert!(row(1).starts_with("/ Search:"));
+        assert!((2..19).any(|y| row(y).contains("Really uninstall 'second' from this project?")));
+        assert!((2..19).any(|y| row(y).contains("↑ Copy 2 of 2 ↓")));
+        let buttons = (2..19).find(|&y| row(y).contains("[yes]  [no]")).unwrap();
+        let yes = (0..80)
+            .find(|&x| buffer[(x, buttons)].symbol() == "y")
+            .unwrap();
+        let no = (0..80)
+            .find(|&x| buffer[(x, buttons)].symbol() == "n")
+            .unwrap();
+        assert!(
+            buffer[(yes, buttons)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert!(
+            buffer[(no, buttons)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert_eq!(buffer[(no, buttons)].bg, Color::Cyan);
+        app.key(key(KeyCode::Left));
+        app.key(key(KeyCode::Enter));
         assert_eq!(app.message, "Uninstalled second");
         assert!(installs.join("first/SKILL.md").is_file());
         assert!(!installs.join("second").exists());

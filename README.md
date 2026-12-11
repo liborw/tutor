@@ -26,11 +26,13 @@ By default, the current directory is the project. Use `--project PATH` to manage
 | `/` | Search as you type; `Enter` keeps the filter, `Esc` clears it |
 | `i` / `u` | Install the selected Available skill / update the selected Installed skill |
 | `h` / `H` (Available) | Hide or unhide the selected skill / toggle whether hidden skills are shown |
-| `d` (Available or Installed) | Uninstall a tracked copy from the current project; use `↑` / `↓` if there are multiple copies, then `y` to confirm or `Esc` to cancel |
+| `d` (Available or Installed) | Uninstall a tracked copy from the current project; use `↑` / `↓` to choose between multiple copies |
 | `a` / `d` (Repositories) | Register a repository (`name URL-or-path`) / unregister the selected repository |
 | `s` | Sync all registered repository caches in the background |
 | `r` | Reload local files and the existing cache without fetching |
 | `q` | Quit |
+
+Uninstalling a skill or unregistering a repository opens a confirmation dialog with `[no]` selected by default.
 
 Search is case-insensitive, and all whitespace-separated terms must appear somewhere in the row's searchable text. For skills this includes the full `SKILL.md`. The TUI indexes that text in memory so typing does not rescan files or contact Git.
 
