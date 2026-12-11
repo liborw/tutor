@@ -54,9 +54,13 @@ impl Fixture {
     }
 
     fn cli(&self, args: &[&str]) -> Output {
+        self.cli_in(&self.project, args)
+    }
+
+    fn cli_in(&self, project: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_tutor"))
             .arg("--project")
-            .arg(&self.project)
+            .arg(project)
             .arg("--data-dir")
             .arg(self.root.path().join("cache"))
             .args(args)
@@ -191,6 +195,45 @@ fn discovers_root_skill_and_never_overwrites_an_untracked_install() {
     );
     assert_eq!(fs::read_to_string(&preexisting).unwrap(), "My own skill");
     assert!(!f.project.join("skills.lock.json").exists());
+}
+
+#[test]
+fn ranks_by_distinct_projects_and_lists_live_installation_paths() {
+    let f = Fixture::new();
+    write(f.repo.join("alpha/SKILL.md"), "Example alpha");
+    write(f.repo.join("zulu/SKILL.md"), "Example zulu");
+    f.commit();
+    f.register();
+    f.run(&["install", "test:alpha"]);
+    f.run(&["install", "test:zulu"]);
+    f.run(&["install", "test:zulu", "--as", "alternative"]);
+    assert_eq!(f.run(&["search"]), "test:alpha\ntest:zulu\n");
+
+    let other = f.root.path().join("other-project");
+    fs::create_dir(&other).unwrap();
+    successful(f.cli_in(&other, &["install", "test:zulu"]));
+    assert_eq!(f.run(&["search", "example"]), "test:zulu\ntest:alpha\n");
+    let locations = f.run(&["locations", "test:zulu"]);
+    assert_eq!(locations.lines().count(), 3);
+    for (project, name) in [
+        (&f.project, "zulu"),
+        (&f.project, "alternative"),
+        (&other, "zulu"),
+    ] {
+        let path = project
+            .canonicalize()
+            .unwrap()
+            .join(".agents/skills")
+            .join(name);
+        assert!(locations.lines().any(|line| Path::new(line) == path));
+    }
+
+    let other_skill = other.join(".agents/skills/zulu");
+    fs::remove_dir_all(&other_skill).unwrap();
+    assert_eq!(f.run(&["search"]), "test:alpha\ntest:zulu\n");
+    assert_eq!(f.run(&["locations", "test:zulu"]).lines().count(), 2);
+    f.run(&["uninstall", "alternative"]);
+    assert_eq!(f.run(&["locations", "test:zulu"]).lines().count(), 1);
 }
 
 #[cfg(unix)]

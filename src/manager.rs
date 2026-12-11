@@ -1,16 +1,18 @@
 use crate::{
+    library::Library,
     package,
     sources::{self, Repo, Sources},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Reverse,
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Origin {
     pub repo: String,
     pub url: String,
@@ -35,9 +37,12 @@ struct Lock {
     skills: BTreeMap<String, Pin>,
 }
 
+type Installations = BTreeMap<PathBuf, Vec<PathBuf>>;
+
 pub struct Skill {
     pub pin: Pin,
     pub text: String,
+    pub installations: Installations,
     directory: PathBuf,
 }
 
@@ -50,6 +55,13 @@ pub struct Catalog {
 impl Catalog {
     pub fn find(&self, source: &Origin) -> Option<&Skill> {
         self.skills.iter().find(|skill| &skill.pin.source == source)
+    }
+
+    pub fn by_id(&self, id: &str) -> Result<&Skill> {
+        self.skills
+            .iter()
+            .find(|skill| skill.pin.source.id() == id)
+            .with_context(|| format!("Unknown skill '{id}'; use search to list IDs"))
     }
 }
 
@@ -96,6 +108,7 @@ impl Installed {
 
 pub struct Manager {
     project: PathBuf,
+    data: PathBuf,
     pub sources: Sources,
 }
 
@@ -107,7 +120,8 @@ impl Manager {
         ensure!(project.is_dir(), "Project must be a directory");
         Ok(Self {
             project,
-            sources: Sources::new(data),
+            sources: Sources::new(data.clone()),
+            data,
         })
     }
 
@@ -118,6 +132,26 @@ impl Manager {
             skills: vec![],
             warnings: vec![],
         };
+        let mut library = Library::load(&self.data)?;
+        let newly_seen = library.projects.insert(self.project.clone());
+        let mut installations = BTreeMap::new();
+        for project in library.projects {
+            let result = (|| -> Result<()> {
+                let lock = read_lock(&project)?;
+                if lock.skills.is_empty() {
+                    return Ok(());
+                }
+                if newly_seen && project == self.project {
+                    Library::track_project(&self.data, &project)?;
+                }
+                record_installations(&project, lock, &mut installations)
+            })();
+            if let Err(error) = result {
+                catalog
+                    .warnings
+                    .push(format!("Tracking {}: {error:#}", project.display()));
+            }
+        }
         for repo in &catalog.repos {
             let root = self.sources.checkout(repo);
             let revision = match self.sources.revision(repo) {
@@ -138,13 +172,15 @@ impl Manager {
                 if entry.file_name() == "SKILL.md" && entry.file_type().is_file() {
                     let directory = entry.path().parent().unwrap();
                     let result: Result<Skill> = (|| {
+                        let source = Origin {
+                            repo: repo.name.clone(),
+                            url: repo.url.clone(),
+                            path: package::source_path(&root, directory)?,
+                        };
                         Ok(Skill {
+                            installations: installations.remove(&source).unwrap_or_default(),
                             pin: Pin {
-                                source: Origin {
-                                    repo: repo.name.clone(),
-                                    url: repo.url.clone(),
-                                    path: package::source_path(&root, directory)?,
-                                },
+                                source,
                                 revision: revision.clone(),
                                 digest: package::digest(directory, false)?,
                             },
@@ -163,6 +199,10 @@ impl Manager {
                 }
             }
         }
+        catalog.skills.sort_by(|a, b| {
+            (Reverse(a.installations.len()), &a.pin.source)
+                .cmp(&(Reverse(b.installations.len()), &b.pin.source))
+        });
         Ok(catalog)
     }
 
@@ -187,8 +227,8 @@ impl Manager {
     }
 
     pub fn installed(&self) -> Result<Vec<Installed>> {
-        let lock = self.lock()?;
-        let root = self.skills_dir()?;
+        let lock = read_lock(&self.project)?;
+        let root = skills_dir(&self.project)?;
         let mut rows = Vec::new();
         for (name, pin) in lock.skills {
             let directory = root.join(&name);
@@ -239,24 +279,25 @@ impl Manager {
         };
         let name = name.unwrap_or(default);
         sources::validate_name(name).context("Choose a valid installation name with --as")?;
-        let lock = self.lock()?;
+        let lock = read_lock(&self.project)?;
         ensure!(
             !lock.skills.contains_key(name),
             "'{name}' is already tracked; use update or choose another name with --as"
         );
-        let destination = self.skills_dir()?.join(name);
+        let destination = skills_dir(&self.project)?.join(name);
         ensure!(
             metadata(&destination)?.is_none(),
             "{} already exists; choose another name with --as",
             destination.display()
         );
+        Library::track_project(&self.data, &self.project)?;
         self.write_skill(name, skill, lock, &destination, false)?;
         Ok(name.into())
     }
 
     pub fn update(&self, name: &str, catalog: &Catalog) -> Result<bool> {
         sources::validate_name(name)?;
-        let lock = self.lock()?;
+        let lock = read_lock(&self.project)?;
         let pin = lock
             .skills
             .get(name)
@@ -264,7 +305,7 @@ impl Manager {
         let skill = catalog
             .find(&pin.source)
             .with_context(|| format!("Source '{}' unavailable", pin.source.id()))?;
-        let destination = self.skills_dir()?.join(name);
+        let destination = skills_dir(&self.project)?.join(name);
         let local = local_state(&destination, pin)?;
         ensure!(
             local != Local::Modified,
@@ -279,12 +320,12 @@ impl Manager {
 
     pub fn uninstall(&self, name: &str) -> Result<()> {
         sources::validate_name(name)?;
-        let mut lock = self.lock()?;
+        let mut lock = read_lock(&self.project)?;
         let pin = lock
             .skills
             .remove(name)
             .with_context(|| format!("'{name}' is not tracked"))?;
-        let root = self.skills_dir()?;
+        let root = skills_dir(&self.project)?;
         let destination = root.join(name);
         match local_state(&destination, &pin)? {
             Local::Modified => bail!(
@@ -361,31 +402,52 @@ impl Manager {
         Ok(())
     }
 
-    fn skills_dir(&self) -> Result<PathBuf> {
-        let agents = self.project.join(".agents");
-        let skills = agents.join("skills");
-        for path in [&agents, &skills] {
-            ensure!(
-                metadata(path)?.is_none_or(|entry| entry.is_dir()),
-                "{} must be a real directory, not a symlink",
-                path.display()
-            );
-        }
-        Ok(skills)
-    }
-
-    fn lock(&self) -> Result<Lock> {
-        let lock: Lock = sources::load_json(&self.project.join("skills.lock.json"))?;
-        for name in lock.skills.keys() {
-            sources::validate_name(name)
-                .context("Invalid installation name in skills.lock.json")?;
-        }
-        Ok(lock)
-    }
-
     fn save_lock(&self, lock: &Lock) -> Result<()> {
         sources::save_json(&self.project.join("skills.lock.json"), lock)
     }
+}
+
+fn record_installations(
+    project: &Path,
+    lock: Lock,
+    usage: &mut BTreeMap<Origin, Installations>,
+) -> Result<()> {
+    let root = skills_dir(project)?;
+    for (name, pin) in lock.skills {
+        let directory = root.join(name);
+        if metadata(&directory)?.is_some_and(|entry| entry.is_dir())
+            && metadata(&directory.join("SKILL.md"))?.is_some_and(|entry| entry.is_file())
+        {
+            usage
+                .entry(pin.source)
+                .or_default()
+                .entry(project.to_owned())
+                .or_default()
+                .push(directory);
+        }
+    }
+    Ok(())
+}
+
+fn skills_dir(project: &Path) -> Result<PathBuf> {
+    let agents = project.join(".agents");
+    let skills = agents.join("skills");
+    for path in [&agents, &skills] {
+        ensure!(
+            metadata(path)?.is_none_or(|entry| entry.is_dir()),
+            "{} must be a real directory, not a symlink",
+            path.display()
+        );
+    }
+    Ok(skills)
+}
+
+fn read_lock(project: &Path) -> Result<Lock> {
+    let lock: Lock = sources::load_json(&project.join("skills.lock.json"))?;
+    for name in lock.skills.keys() {
+        sources::validate_name(name).context("Invalid installation name in skills.lock.json")?;
+    }
+    Ok(lock)
 }
 
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {

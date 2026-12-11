@@ -1,3 +1,4 @@
+mod library;
 mod manager;
 mod package;
 mod sources;
@@ -35,6 +36,8 @@ enum Action {
     Sync { name: Option<String> },
     /// List available skills; optionally search all of SKILL.md.
     Search { query: Vec<String> },
+    /// List the paths where a skill is currently installed.
+    Locations { id: String },
     /// List installed skills and show local and cached upstream changes.
     Status,
     /// Copy an available skill into this project.
@@ -121,6 +124,12 @@ fn run() -> Result<()> {
                 }
             }
         }
+        Action::Locations { id } => {
+            let catalog = open_catalog(&manager)?;
+            for path in catalog.by_id(&id)?.installations.values().flatten() {
+                println!("{}", tui::safe(&path.to_string_lossy()));
+            }
+        }
         Action::Status => {
             let catalog = open_catalog(&manager)?;
             for row in manager.installed()? {
@@ -141,12 +150,7 @@ fn run() -> Result<()> {
         }
         Action::Install { id, name } => {
             let catalog = open_catalog(&manager)?;
-            let skill = catalog
-                .skills
-                .iter()
-                .find(|skill| skill.pin.source.id() == id)
-                .with_context(|| format!("Unknown skill '{id}'; use search to list IDs"))?;
-            let name = manager.install(skill, name.as_deref())?;
+            let name = manager.install(catalog.by_id(&id)?, name.as_deref())?;
             println!("Installed {name}");
         }
         Action::Update { name } => {

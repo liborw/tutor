@@ -132,7 +132,11 @@ impl App {
                     let title = skill.pin.source.id();
                     let index = searchable(&[&title, &skill.pin.source.url, &skill.text]);
                     Row {
-                        title: safe(&title),
+                        title: format!(
+                            "{}  [{} projects]",
+                            safe(&title),
+                            skill.installations.len()
+                        ),
                         index,
                     }
                 })
@@ -474,13 +478,18 @@ impl App {
         match self.view {
             View::Available => {
                 let skill = &self.catalog.skills[i];
-                format!(
-                    "{}\n{}\nCommit: {}\n\n{}",
+                use std::fmt::Write;
+                let mut details = format!(
+                    "{}\n{}\nCommit: {}\nInstalled in {} tracked projects\n",
                     safe(&skill.pin.source.id()),
                     safe(&skill.pin.source.url),
                     skill.pin.revision,
-                    multiline(&skill.text)
-                )
+                    skill.installations.len()
+                );
+                for path in skill.installations.values().flatten() {
+                    let _ = writeln!(details, "  {}", safe(&path.to_string_lossy()));
+                }
+                format!("{details}\n{}", multiline(&skill.text))
             }
             View::Installed => {
                 let row = &self.installed[i];

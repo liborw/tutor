@@ -31,6 +31,12 @@ By default, the current directory is the project. Use `--project PATH` to manage
 
 Search is case-insensitive, and all whitespace-separated terms must appear somewhere in the row's searchable text. For skills this includes the full `SKILL.md`. The TUI indexes that text in memory so typing does not rescan files or contact Git.
 
+## Installation popularity
+
+The Available tab and `tutor search` rank skills by how many distinct tracked projects have them installed, with ties sorted by skill ID. The Available preview shows the installation directories; `tutor locations ID` prints them on the command line. Multiple copies in one project count as one project. This measures installations, not how often an agent invokes a skill.
+
+Projects are registered when you install a skill or open a project with an existing lock file. Tutor checks those projects' lock files and installation directories on reload, so missing and uninstalled copies no longer count. Project paths are stored in `library.json` in your data directory, not in the project lock file.
+
 ## Installs and change detection
 
 - A skill ID has the form `repository:relative/directory` (`repository:.` for a skill at the root). Installs copy the skill's directory and its supporting regular files into `.agents/skills/<name>/`. Git metadata and symlinks are not copied; submodules are not fetched. Use `tutor install ID --as NAME` to pick a different destination.
