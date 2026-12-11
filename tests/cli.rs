@@ -97,6 +97,42 @@ fn write(path: impl AsRef<Path>, content: &str) {
 }
 
 #[test]
+fn repo_add_reports_only_the_new_repos_skills() {
+    let f = Fixture::new();
+    write(f.repo.join("README.md"), "No skills yet");
+    f.commit();
+    let repo = f.repo.to_str().unwrap();
+    assert_eq!(
+        f.run(&["repo", "add", "test", repo]),
+        "No skills found in test; repository not added\n"
+    );
+    assert!(f.run(&["repo", "list"]).is_empty());
+    assert!(!f.root.path().join("cache/repos.json").exists());
+    assert_eq!(
+        fs::read_dir(f.root.path().join("cache/repos"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    write(f.repo.join("SKILL.md"), "Root skill");
+    f.commit();
+    assert_eq!(
+        f.run(&["repo", "add", "test", repo]),
+        "Added test (1 skill)\n  test:test\n"
+    );
+    assert!(f.run(&["repo", "list"]).starts_with("test\t"));
+
+    write(f.repo.join("review/SKILL.md"), "Flat skill");
+    write(f.repo.join("skills/review/SKILL.md"), "Nested skill");
+    f.commit();
+    assert_eq!(
+        f.run(&["repo", "add", "other", repo]),
+        "Added other (3 skills)\n  other:./review\n  other:./skills/review\n  other:other\n"
+    );
+}
+
+#[test]
 fn tracks_local_and_upstream_changes_independently() {
     let f = Fixture::new();
     let manifest = f.repo.join("nested/example/SKILL.md");

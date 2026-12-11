@@ -1,4 +1,4 @@
-use crate::manager::{Catalog, Installed, Manager, matches, searchable};
+use crate::manager::{Catalog, Installed, Manager, RepoAddition, matches, searchable, skill_ids};
 use anyhow::{Result, ensure};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
@@ -30,6 +30,11 @@ enum Input {
     ConfirmUninstall(String),
 }
 
+enum RepoOperation {
+    Add(RepoAddition),
+    Synced,
+}
+
 struct Row {
     title: String,
     index: String,
@@ -48,7 +53,7 @@ struct App {
     query: String,
     scroll: u16,
     message: String,
-    pending: Option<JoinHandle<Result<String>>>,
+    pending: Option<JoinHandle<Result<RepoOperation>>>,
 }
 
 pub fn run(manager: Manager) -> Result<()> {
@@ -90,7 +95,13 @@ impl App {
                 let result = worker.join().unwrap_or_else(|_| {
                     Err(anyhow::anyhow!("Repository operation stopped unexpectedly"))
                 });
-                self.report(result);
+                match result {
+                    Ok(RepoOperation::Add(addition)) => self.report_addition(addition),
+                    Ok(RepoOperation::Synced) => self.report(Ok(
+                        "Repositories synced; installed files were not changed".into(),
+                    )),
+                    Err(error) => self.report(Err(error)),
+                }
             }
             terminal.draw(|frame| self.draw(frame))?;
             if self.pending.is_some() && !event::poll(Duration::from_millis(100))? {
@@ -122,6 +133,27 @@ impl App {
             (Ok(message), Err(error)) => format!("{message}; reload failed: {error:#}"),
             (Err(error), Err(reload)) => format!("{error:#}; reload failed: {reload:#}"),
         };
+    }
+
+    fn report_addition(&mut self, addition: RepoAddition) {
+        let mut message = addition.message();
+        if let Some(warning) = addition.warnings.first() {
+            message.push_str(&format!("; warning: {warning}"));
+        }
+        if addition.skill_ids.is_empty() {
+            self.message = message;
+            return;
+        }
+        self.report(Ok(message));
+        if self.view == View::Repositories {
+            self.query.clear();
+            self.filter();
+            self.state.select(
+                self.visible
+                    .iter()
+                    .position(|&i| self.catalog.repos[i].name == addition.name),
+            );
+        }
     }
 
     fn rebuild(&mut self) {
@@ -225,10 +257,9 @@ impl App {
                             && !url.trim().is_empty()
                         {
                             let (name, url) = (name.to_owned(), url.trim().to_owned());
-                            let sources = self.manager.sources.clone();
+                            let manager = self.manager.clone();
                             self.pending = Some(thread::spawn(move || {
-                                sources.add(&name, &url)?;
-                                Ok(format!("Added {name}"))
+                                manager.add_repo(&name, &url).map(RepoOperation::Add)
                             }));
                             self.message = "Cloning repository…".into();
                             self.input = Input::Browse;
@@ -318,7 +349,7 @@ impl App {
                         })
                         .collect();
                     ensure!(errors.is_empty(), "{}", errors.join("; "));
-                    Ok("Repositories synced; installed files were not changed".into())
+                    Ok(RepoOperation::Synced)
                 }));
             }
             KeyCode::Char('a') if self.view == View::Repositories && self.pending.is_none() => {
@@ -545,17 +576,24 @@ impl App {
             }
             View::Repositories => {
                 let repo = &self.catalog.repos[i];
-                let count = self
-                    .catalog
-                    .skills
-                    .iter()
-                    .filter(|skill| skill.pin.source.repo == repo.name)
-                    .count();
-                format!(
-                    "{}\n{}\n{count} skills in the cache",
+                let ids = skill_ids(
+                    self.catalog
+                        .skills
+                        .iter()
+                        .filter(|skill| skill.pin.source.repo == repo.name),
+                );
+                let count = ids.len();
+                let label = if count == 1 { "skill" } else { "skills" };
+                let mut details = format!(
+                    "{}\n{}\n{count} {label} in the cache",
                     repo.name,
                     safe(&repo.url)
-                )
+                );
+                for id in ids {
+                    details.push_str("\n  ");
+                    details.push_str(&safe(&id));
+                }
+                details
             }
         }
     }

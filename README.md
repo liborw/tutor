@@ -13,6 +13,8 @@ tutor install community:code-review                          # use an ID printed
 tutor                                                         # open the TUI
 ```
 
+`tutor repo add` prints the number of skills discovered in the new repository and lists their IDs. In the TUI, the Repositories tab shows the same information in the selected repository's details pane. If no skills are found, the repository is not registered or cached.
+
 By default, the current directory is the project. Use `--project PATH` to manage another project. Repository registration and the cache are shared across projects by default (`$XDG_DATA_HOME/tutor`, or `~/.local/share/tutor` when unset; `%LOCALAPPDATA%/tutor` on Windows). Override this with `--data-dir PATH` or `TUTOR_DATA_DIR`.
 
 ## Terminal UI

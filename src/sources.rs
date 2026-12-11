@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Repo {
@@ -40,21 +40,32 @@ impl Sources {
         ))
     }
 
-    pub fn add(&self, name: &str, url: &str) -> Result<()> {
+    pub fn prepare_add(&self, name: &str, url: &str) -> Result<(Repo, TempDir)> {
         validate_name(name)?;
-        let mut repos = self.list()?;
-        ensure!(
-            !repos.iter().any(|r| r.name == name),
-            "Repository '{name}' already exists"
-        );
+        ensure_new_name(&self.list()?, name)?;
         let repo = Repo {
             name: name.into(),
             url: normalize_url(url)?,
         };
-        self.sync(&repo)?;
+        let staged = self.clone_checkout(&repo)?;
+        Ok((repo, staged))
+    }
+
+    pub fn register(&self, repo: Repo, staged: TempDir) -> Result<()> {
+        let mut repos = self.list()?;
+        ensure_new_name(&repos, &repo.name)?;
+        let path = self.checkout(&repo);
+        let staged_path = staged.path().join("checkout");
+        fs::rename(&staged_path, &path)
+            .with_context(|| format!("Caching repository '{}'", repo.name))?;
         repos.push(repo);
         repos.sort_by(|a, b| a.name.cmp(&b.name));
-        save_json(&self.root.join("repos.json"), &repos)
+        if let Err(error) = save_json(&self.root.join("repos.json"), &repos) {
+            // Return the checkout to the temporary directory for cleanup.
+            let _ = fs::rename(path, staged_path);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {
@@ -70,10 +81,6 @@ impl Sources {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e).context("Repository unregistered, but its cache could not be removed"),
         }
-    }
-
-    pub fn revision(&self, repo: &Repo) -> Result<String> {
-        checkout_git(&self.checkout(repo), &["rev-parse", "--verify", "HEAD"])
     }
 
     pub fn sync(&self, repo: &Repo) -> Result<()> {
@@ -96,28 +103,46 @@ impl Sources {
                     &["reset", "--hard", "--no-recurse-submodules", "FETCH_HEAD"],
                 )?;
             } else {
-                let parent = path.parent().unwrap();
-                fs::create_dir_all(parent)?;
-                let temp = tempfile::tempdir_in(parent)?;
-                git(
-                    temp.path(),
-                    false,
-                    &[
-                        "clone",
-                        "--no-local",
-                        "--single-branch",
-                        "--no-tags",
-                        "--",
-                        &repo.url,
-                        "checkout",
-                    ],
-                )?;
-                fs::rename(temp.path().join("checkout"), path)?;
+                let staged = self.clone_checkout(repo)?;
+                fs::rename(staged.path().join("checkout"), path)?;
             }
             Ok(())
         })()
         .with_context(|| format!("Syncing repository '{}'", repo.name))
     }
+
+    fn clone_checkout(&self, repo: &Repo) -> Result<TempDir> {
+        let parent = self.root.join("repos");
+        fs::create_dir_all(&parent)?;
+        let temp = tempfile::tempdir_in(parent)?;
+        git(
+            temp.path(),
+            false,
+            &[
+                "clone",
+                "--no-local",
+                "--single-branch",
+                "--no-tags",
+                "--",
+                &repo.url,
+                "checkout",
+            ],
+        )
+        .with_context(|| format!("Cloning repository '{}'", repo.name))?;
+        Ok(temp)
+    }
+}
+
+fn ensure_new_name(repos: &[Repo], name: &str) -> Result<()> {
+    ensure!(
+        !repos.iter().any(|repo| repo.name == name),
+        "Repository '{name}' already exists"
+    );
+    Ok(())
+}
+
+pub fn revision(path: &Path) -> Result<String> {
+    checkout_git(path, &["rev-parse", "--verify", "HEAD"])
 }
 
 fn checkout_git(cwd: &Path, args: &[&str]) -> Result<String> {

@@ -64,7 +64,7 @@ enum Action {
 
 #[derive(Subcommand)]
 enum RepoAction {
-    /// Clone and register a repository (URL or local Git path).
+    /// Clone a repository (URL or local Git path) and register it if it contains skills.
     Add { name: String, url: String },
     /// List registered repositories.
     List,
@@ -96,8 +96,14 @@ fn run() -> Result<()> {
         Action::Tui => tui::run(manager)?,
         Action::Repo(action) => match action {
             RepoAction::Add { name, url } => {
-                manager.sources.add(&name, &url)?;
-                println!("Added {name}");
+                let addition = manager.add_repo(&name, &url)?;
+                println!("{}", addition.message());
+                for id in addition.skill_ids {
+                    println!("  {}", tui::safe(&id));
+                }
+                for warning in addition.warnings {
+                    eprintln!("Warning: {}", tui::safe(&warning));
+                }
             }
             RepoAction::List => {
                 for repo in manager.sources.list()? {

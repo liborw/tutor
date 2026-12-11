@@ -63,6 +63,24 @@ pub struct Skill {
     directory: PathBuf,
 }
 
+pub fn skill_ids<'a>(skills: impl IntoIterator<Item = &'a Skill>) -> Vec<String> {
+    let mut by_id = BTreeMap::<_, Vec<_>>::new();
+    for skill in skills {
+        let source = &skill.pin.source;
+        by_id.entry(source.id()).or_default().push(source);
+    }
+    let mut ids = Vec::new();
+    for (id, sources) in by_id {
+        if sources.len() == 1 {
+            ids.push(id);
+        } else {
+            ids.extend(sources.into_iter().map(Origin::qualified_id));
+        }
+    }
+    ids.sort();
+    ids
+}
+
 pub struct Catalog {
     pub repos: Vec<Repo>,
     pub skills: Vec<Skill>,
@@ -145,6 +163,25 @@ impl Installed {
     }
 }
 
+pub struct RepoAddition {
+    pub name: String,
+    pub skill_ids: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl RepoAddition {
+    pub fn message(&self) -> String {
+        let count = self.skill_ids.len();
+        let name = &self.name;
+        match count {
+            0 => format!("No skills found in {name}; repository not added"),
+            1 => format!("Added {name} (1 skill)"),
+            _ => format!("Added {name} ({count} skills)"),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Manager {
     project: PathBuf,
     data: PathBuf,
@@ -161,6 +198,20 @@ impl Manager {
             project,
             sources: Sources::new(data.clone()),
             data,
+        })
+    }
+
+    pub fn add_repo(&self, name: &str, url: &str) -> Result<RepoAddition> {
+        let (repo, staged) = self.sources.prepare_add(name, url)?;
+        let (skills, warnings) = Self::scan_repo(&repo, &staged.path().join("checkout"));
+        let skill_ids = skill_ids(&skills);
+        if !skill_ids.is_empty() {
+            self.sources.register(repo, staged)?;
+        }
+        Ok(RepoAddition {
+            name: name.into(),
+            skill_ids,
+            warnings,
         })
     }
 
@@ -192,52 +243,14 @@ impl Manager {
             }
         }
         for repo in &catalog.repos {
-            let root = self.sources.checkout(repo);
-            let revision = match self.sources.revision(repo) {
-                Ok(rev) => rev,
-                Err(error) => {
-                    catalog.warnings.push(format!("{}: {error:#}", repo.name));
-                    continue;
-                }
-            };
-            for entry in package::walk(&root) {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) => {
-                        catalog.warnings.push(format!("{}: {error}", repo.name));
-                        continue;
-                    }
-                };
-                if entry.file_name() == "SKILL.md" && entry.file_type().is_file() {
-                    let directory = entry.path().parent().unwrap();
-                    let result: Result<Skill> = (|| {
-                        let source = Origin {
-                            repo: repo.name.clone(),
-                            url: repo.url.clone(),
-                            path: package::source_path(&root, directory)?,
-                        };
-                        Ok(Skill {
-                            hidden: library.hidden.contains(&source),
-                            installations: installations.remove(&source).unwrap_or_default(),
-                            pin: Pin {
-                                source,
-                                revision: revision.clone(),
-                                digest: package::digest(directory, false)?,
-                            },
-                            text: fs::read_to_string(entry.path())?,
-                            directory: directory.to_owned(),
-                        })
-                    })();
-                    match result {
-                        Ok(skill) => catalog.skills.push(skill),
-                        Err(error) => catalog.warnings.push(format!(
-                            "{}: {}: {error:#}",
-                            repo.name,
-                            entry.path().display()
-                        )),
-                    }
-                }
+            let (mut skills, warnings) = Self::scan_repo(repo, &self.sources.checkout(repo));
+            for skill in &mut skills {
+                let source = &skill.pin.source;
+                skill.hidden = library.hidden.contains(source);
+                skill.installations = installations.remove(source).unwrap_or_default();
             }
+            catalog.skills.extend(skills);
+            catalog.warnings.extend(warnings);
         }
         catalog.skills.sort_by(|a, b| {
             let (left, right) = (&a.pin.source, &b.pin.source);
@@ -255,6 +268,53 @@ impl Manager {
                 ))
         });
         Ok(catalog)
+    }
+
+    fn scan_repo(repo: &Repo, root: &Path) -> (Vec<Skill>, Vec<String>) {
+        let revision = match sources::revision(root) {
+            Ok(rev) => rev,
+            Err(error) => return (vec![], vec![format!("{}: {error:#}", repo.name)]),
+        };
+        let mut skills = Vec::new();
+        let mut warnings = Vec::new();
+        for entry in package::walk(root) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    warnings.push(format!("{}: {error}", repo.name));
+                    continue;
+                }
+            };
+            if entry.file_name() == "SKILL.md" && entry.file_type().is_file() {
+                let directory = entry.path().parent().unwrap();
+                let result: Result<Skill> = (|| {
+                    Ok(Skill {
+                        hidden: false,
+                        installations: BTreeMap::new(),
+                        pin: Pin {
+                            source: Origin {
+                                repo: repo.name.clone(),
+                                url: repo.url.clone(),
+                                path: package::source_path(root, directory)?,
+                            },
+                            revision: revision.clone(),
+                            digest: package::digest(directory, false)?,
+                        },
+                        text: fs::read_to_string(entry.path())?,
+                        directory: directory.to_owned(),
+                    })
+                })();
+                match result {
+                    Ok(skill) => skills.push(skill),
+                    Err(error) => warnings.push(format!(
+                        "{}: {}: {error:#}",
+                        repo.name,
+                        entry.path().display()
+                    )),
+                }
+            }
+        }
+        (skills, warnings)
     }
 
     pub fn set_hidden(&self, skill: &Skill, hidden: bool) -> Result<()> {
