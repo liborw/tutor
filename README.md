@@ -26,7 +26,7 @@ By default, the current directory is the project. Use `--project PATH` to manage
 | `/` | Search as you type; `Enter` keeps the filter, `Esc` clears it |
 | `i` / `u` | Install the selected Available skill / update the selected Installed skill |
 | `h` / `H` (Available) | Hide or unhide the selected skill / toggle whether hidden skills are shown |
-| `d` (Installed) | Uninstall the selected tracked skill; press `y` to confirm or `Esc` to cancel |
+| `d` (Available or Installed) | Uninstall a tracked copy from the current project; use `↑` / `↓` if there are multiple copies, then `y` to confirm or `Esc` to cancel |
 | `a` / `d` (Repositories) | Register a repository (`name URL-or-path`) / unregister the selected repository |
 | `s` | Sync all registered repository caches in the background |
 | `r` | Reload local files and the existing cache without fetching |
@@ -36,7 +36,7 @@ Search is case-insensitive, and all whitespace-separated terms must appear somew
 
 ## Popularity and hidden skills
 
-The Available tab and `tutor search` rank skills by how many distinct tracked projects have them installed, with ties sorted by skill ID. The Available preview shows the installation directories; `tutor locations ID` prints them on the command line. Multiple copies in one project count as one project. This measures installations, not how often an agent invokes a skill.
+The Available tab marks skills installed in the current project with `✓` and lists them first. Within each group, skills rank by how many distinct tracked projects have them installed, with ties sorted by skill ID. `tutor search` uses the same popularity ranking without moving local installs to the top. The Available preview shows the installation directories; `tutor locations ID` prints them on the command line. Multiple copies in one project count as one project. This measures installations, not how often an agent invokes a skill.
 
 Projects are registered when you install a skill or open a project with an existing lock file. Tutor checks those projects' lock files and installation directories on reload, so missing and uninstalled copies no longer count. Project paths and hidden-skill preferences are stored in `library.json` in your data directory, not in the project lock file.
 

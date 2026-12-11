@@ -341,6 +341,13 @@ impl Manager {
             .collect())
     }
 
+    pub fn installation_paths_here<'a>(&self, skill: &'a Skill) -> &'a [PathBuf] {
+        skill
+            .installations
+            .get(&self.project)
+            .map_or(&[], Vec::as_slice)
+    }
+
     pub fn installed(&self) -> Result<Vec<Installed>> {
         let lock = read_lock(&self.project)?;
         let root = skills_dir(&self.project)?;

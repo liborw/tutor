@@ -31,7 +31,10 @@ enum Input {
     Search,
     Add(String),
     ConfirmRemove(String),
-    ConfirmUninstall(String),
+    ConfirmUninstall {
+        names: Vec<String>,
+        selected: usize,
+    },
 }
 
 enum RepoOperation {
@@ -42,6 +45,8 @@ enum RepoOperation {
 struct Row {
     title: String,
     index: String,
+    hidden: bool,
+    installed_here: bool,
 }
 
 struct App {
@@ -65,24 +70,7 @@ pub fn run(manager: Manager) -> Result<()> {
         stdin().is_terminal() && stdout().is_terminal(),
         "The TUI needs an interactive terminal; try `tutor --help` for CLI commands"
     );
-    let catalog = manager.catalog()?;
-    let installed = manager.installed()?;
-    let mut app = App {
-        manager,
-        catalog,
-        installed,
-        view: View::Available,
-        show_hidden: false,
-        rows: vec![],
-        visible: vec![],
-        state: ListState::default(),
-        input: Input::default(),
-        query: String::new(),
-        scroll: 0,
-        message: String::new(),
-        pending: None,
-    };
-    app.rebuild();
+    let mut app = App::new(manager)?;
     let mut terminal = ratatui::try_init()?;
     let result = app.run(&mut terminal);
     let restored = ratatui::try_restore();
@@ -92,6 +80,28 @@ pub fn run(manager: Manager) -> Result<()> {
 }
 
 impl App {
+    fn new(manager: Manager) -> Result<Self> {
+        let catalog = manager.catalog()?;
+        let installed = manager.installed()?;
+        let mut app = Self {
+            manager,
+            catalog,
+            installed,
+            view: View::Available,
+            show_hidden: false,
+            rows: vec![],
+            visible: vec![],
+            state: ListState::default(),
+            input: Input::default(),
+            query: String::new(),
+            scroll: 0,
+            message: String::new(),
+            pending: None,
+        };
+        app.rebuild();
+        Ok(app)
+    }
+
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         loop {
             if self.pending.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -169,13 +179,16 @@ impl App {
                 .map(|skill| {
                     let title = skill.pin.source.id();
                     let index = searchable(&[&title, &skill.pin.source.url, &skill.text]);
+                    let installed_here = !self.manager.installation_paths_here(skill).is_empty();
                     Row {
                         title: format!(
                             "{}{}",
-                            if skill.hidden { "[hidden] " } else { "" },
-                            safe(&title)
+                            safe(&title),
+                            if skill.hidden { " [hidden]" } else { "" }
                         ),
                         index,
+                        hidden: skill.hidden,
+                        installed_here,
                     }
                 })
                 .collect(),
@@ -198,6 +211,8 @@ impl App {
                     Row {
                         title: format!("{}  [{status}]", safe(&installed.name)),
                         index,
+                        hidden: false,
+                        installed_here: false,
                     }
                 })
                 .collect(),
@@ -208,6 +223,8 @@ impl App {
                 .map(|repo| Row {
                     title: format!("{}  {}", repo.name, safe(&repo.url)),
                     index: searchable(&[&repo.name, &repo.url]),
+                    hidden: false,
+                    installed_here: false,
                 })
                 .collect(),
         };
@@ -215,16 +232,7 @@ impl App {
     }
 
     fn filter(&mut self) {
-        let query = self.query.to_lowercase();
-        self.visible = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                self.view != View::Available || self.show_hidden || !self.catalog.skills[*i].hidden
-            })
-            .filter_map(|(i, row)| matches(&row.index, &query).then_some(i))
-            .collect();
+        self.visible = visible_rows(&self.rows, &self.query, self.show_hidden);
         self.state = ListState::default().with_selected((!self.visible.is_empty()).then_some(0));
         self.scroll = 0;
     }
@@ -287,15 +295,22 @@ impl App {
                 self.input = Input::Browse;
                 return true;
             }
-            Input::ConfirmUninstall(name) => {
-                if key.code == KeyCode::Char('y') {
-                    let result = self
-                        .manager
-                        .uninstall(name)
-                        .map(|()| format!("Uninstalled {name}"));
-                    self.report(result);
+            Input::ConfirmUninstall { names, selected } => {
+                match key.code {
+                    KeyCode::Up => *selected = selected.saturating_sub(1),
+                    KeyCode::Down => *selected = (*selected + 1).min(names.len() - 1),
+                    KeyCode::Char('y') => {
+                        let name = &names[*selected];
+                        let result = self
+                            .manager
+                            .uninstall(name)
+                            .map(|()| format!("Uninstalled {name}"));
+                        self.input = Input::Browse;
+                        self.report(result);
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') => self.input = Input::Browse,
+                    _ => (),
                 }
-                self.input = Input::Browse;
                 return true;
             }
             Input::Search => {
@@ -363,11 +378,30 @@ impl App {
                     self.input = Input::ConfirmRemove(self.catalog.repos[i].name.clone());
                 }
             }
+            KeyCode::Char('d') if self.view == View::Available && self.pending.is_none() => {
+                if let Some(i) = self.selected() {
+                    let skill = &self.catalog.skills[i];
+                    let names = self
+                        .manager
+                        .installation_paths_here(skill)
+                        .iter()
+                        .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+                        .collect::<Vec<_>>();
+                    if names.is_empty() {
+                        self.message = format!("{} is not installed here", skill.pin.source.id());
+                    } else {
+                        self.input = Input::ConfirmUninstall { names, selected: 0 };
+                    }
+                }
+            }
             KeyCode::Char('d') if self.view == View::Installed && self.pending.is_none() => {
                 if let Some(i) = self.selected() {
                     let skill = &self.installed[i];
                     if skill.pin.is_some() {
-                        self.input = Input::ConfirmUninstall(skill.name.clone());
+                        self.input = Input::ConfirmUninstall {
+                            names: vec![skill.name.clone()],
+                            selected: 0,
+                        };
                     } else {
                         self.message = format!("'{}' is not tracked by tutor", skill.name);
                     }
@@ -487,7 +521,18 @@ impl App {
             Input::ConfirmRemove(name) => {
                 format!("Unregister {name}? [y/N] Installed files will be kept.")
             }
-            Input::ConfirmUninstall(name) => format!("Uninstall [y/N]: {name}"),
+            Input::ConfirmUninstall { names, selected } => {
+                let name = safe(&names[*selected]);
+                if names.len() > 1 {
+                    format!(
+                        "Uninstall {name}? [y/N] · ↑↓ choose copy ({}/{})",
+                        selected + 1,
+                        names.len()
+                    )
+                } else {
+                    format!("Uninstall {name}? [y/N]")
+                }
+            }
         };
         frame.render_widget(Paragraph::new(input), prompt);
         let list_block = Block::new()
@@ -506,7 +551,12 @@ impl App {
                 let title = self.rows[i].title.as_str();
                 if self.view == View::Available {
                     let count = self.catalog.skills[i].installations.len();
-                    ListItem::new(available_row(title, count, row_width))
+                    ListItem::new(available_row(
+                        title,
+                        self.rows[i].installed_here,
+                        count,
+                        row_width,
+                    ))
                 } else {
                     ListItem::new(title)
                 }
@@ -553,8 +603,10 @@ impl App {
         };
         frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: true }), message);
         let action = match self.view {
-            View::Available if self.show_hidden => "i install · h hide/unhide · H exclude hidden",
-            View::Available => "i install · h hide · H show hidden",
+            View::Available if self.show_hidden => {
+                "i install · d uninstall · h hide/unhide · H exclude hidden"
+            }
+            View::Available => "i install · d uninstall · h hide · H show hidden",
             View::Installed => "u update · d uninstall",
             View::Repositories => "a add · d remove",
         };
@@ -632,15 +684,30 @@ impl App {
     }
 }
 
-fn available_row(title: &str, count: usize, width: usize) -> Line<'_> {
+fn visible_rows(rows: &[Row], query: &str, show_hidden: bool) -> Vec<usize> {
+    let query = query.to_lowercase();
+    let mut visible: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| (show_hidden || !row.hidden) && matches(&row.index, &query))
+        .map(|(i, _)| i)
+        .collect();
+    // Keep the catalog's popularity order within each group.
+    visible.sort_by_key(|&i| !rows[i].installed_here);
+    visible
+}
+
+fn available_row(title: &str, installed_here: bool, count: usize, width: usize) -> Line<'_> {
+    let marker = Span::raw(if installed_here { "✓ " } else { "  " });
     let title = Span::raw(title);
     let badge = Span::raw(format!("↓ {count}"));
+    let content_width = width.saturating_sub(marker.width());
     let badge_width = badge.width();
-    if badge_width > width {
-        return Line::from(title);
+    if content_width < badge_width + 2 {
+        return Line::from(vec![marker, title]);
     }
 
-    let title_budget = width.saturating_sub(badge_width + 1);
+    let title_budget = content_width - badge_width - 1;
     let mut clipped = String::new();
     let mut used = 0;
     for grapheme in title.styled_graphemes(Style::default()) {
@@ -652,8 +719,9 @@ fn available_row(title: &str, count: usize, width: usize) -> Line<'_> {
         used += size;
     }
     Line::from(vec![
+        marker,
         Span::raw(clipped),
-        Span::raw(" ".repeat(width - badge_width - used)),
+        Span::raw(" ".repeat(content_width - badge_width - used)),
         badge,
     ])
 }
@@ -674,13 +742,94 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
-    fn install_counts_align_with_and_without_selection_highlight() -> Result<()> {
+    fn available_tab_uninstalls_only_the_confirmed_local_copy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("source");
+        let project = temp.path().join("project");
+        std::fs::create_dir(&repo)?;
+        std::fs::create_dir(&project)?;
+        std::fs::write(repo.join("SKILL.md"), "Example skill\n")?;
+        for args in [
+            &["init", "-b", "main"][..],
+            &["add", "SKILL.md"],
+            &["commit", "-m", "Add skill"],
+        ] {
+            let output = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "user.name=Tutor Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=",
+                ])
+                .args(args)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let manager = Manager::new(project.clone(), temp.path().join("data"))?;
+        manager.add_repo("example", repo.to_str().unwrap())?;
+        let catalog = manager.catalog()?;
+        let skill = &catalog.skills[0];
+        for name in ["first", "second"] {
+            manager.install(skill, Some(name))?;
+        }
+        let installs = project.join(".agents/skills");
+        std::fs::write(installs.join("first/SKILL.md"), "Local edit\n")?;
+        let mut app = App::new(manager)?;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.key(key(KeyCode::Char('d')));
+        app.key(key(KeyCode::Esc));
+        assert!(installs.join("second/SKILL.md").is_file());
+
+        app.key(key(KeyCode::Char('d')));
+        app.key(key(KeyCode::Char('y')));
+        assert!(app.message.contains("local changes"));
+
+        app.key(key(KeyCode::Char('d')));
+        app.key(key(KeyCode::Down));
+        app.key(key(KeyCode::Char('y')));
+        assert_eq!(app.message, "Uninstalled second");
+        assert!(installs.join("first/SKILL.md").is_file());
+        assert!(!installs.join("second").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn installed_skills_come_first_without_bypassing_filters() {
+        let row = |index: &str, installed_here, hidden| Row {
+            title: index.into(),
+            index: index.into(),
+            hidden,
+            installed_here,
+        };
+        let rows = [
+            row("match one", false, false),
+            row("match two", false, false),
+            row("match three", true, false),
+            row("match four", true, false),
+            row("match five", true, true),
+            row("excluded", true, false),
+        ];
+        assert_eq!(visible_rows(&rows, "MATCH", false), [2, 3, 0, 1]);
+        assert_eq!(visible_rows(&rows, "MATCH", true), [2, 3, 4, 0, 1]);
+    }
+
+    #[test]
+    fn skill_names_and_install_counts_align_across_rows() -> Result<()> {
         let mut terminal = Terminal::new(TestBackend::new(16, 4))?;
         let mut state = ListState::default().with_selected(Some(0));
         terminal.draw(|frame| {
             let list = List::new([
-                available_row("repo:a", 0, 12),
-                available_row("repo:界界界", 12, 12),
+                available_row("repo:a", true, 1, 12),
+                available_row("repo:界界界", false, 12, 12),
             ])
             .block(Block::bordered())
             .highlight_symbol(SELECTION_MARKER);
@@ -688,8 +837,12 @@ mod tests {
         })?;
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(1, 1)].symbol(), "›");
+        assert_eq!(buffer[(3, 1)].symbol(), "✓");
+        assert_eq!(buffer[(3, 2)].symbol(), " ");
+        assert_eq!(buffer[(5, 1)].symbol(), "r");
+        assert_eq!(buffer[(5, 2)].symbol(), "r");
         assert_eq!(buffer[(12, 1)].symbol(), "↓");
-        assert_eq!(buffer[(14, 1)].symbol(), "0");
+        assert_eq!(buffer[(14, 1)].symbol(), "1");
         assert_eq!(buffer[(11, 2)].symbol(), "↓");
         assert_eq!(buffer[(13, 2)].symbol(), "1");
         assert_eq!(buffer[(14, 2)].symbol(), "2");
@@ -698,6 +851,9 @@ mod tests {
 
     #[test]
     fn a_badge_that_cannot_fit_does_not_replace_the_title() {
-        assert_eq!(available_row("repo:a", 12, 3), Line::from("repo:a"));
+        assert_eq!(
+            available_row("repo:a", true, 12, 3),
+            Line::from(vec![Span::raw("✓ "), Span::raw("repo:a")])
+        );
     }
 }
