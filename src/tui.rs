@@ -5,6 +5,7 @@ use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
+    text::{Line, Span},
     widgets::{Block, List, ListItem, ListState, Paragraph, Tabs, Wrap},
 };
 use std::{
@@ -12,6 +13,8 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+
+const SELECTION_MARKER: &str = "› ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -167,10 +170,9 @@ impl App {
                     let index = searchable(&[&title, &skill.pin.source.url, &skill.text]);
                     Row {
                         title: format!(
-                            "{}{}  [{} projects]",
+                            "{}{}",
                             if skill.hidden { "[hidden] " } else { "" },
-                            safe(&title),
-                            skill.installations.len()
+                            safe(&title)
                         ),
                         index,
                     }
@@ -481,10 +483,25 @@ impl App {
             Input::ConfirmUninstall(name) => format!("Uninstall [y/N]: {name}"),
         };
         frame.render_widget(Paragraph::new(input), prompt);
+        let list_block = Block::bordered().title(format!(" {} matches ", self.visible.len()));
+        let marker_width = if self.state.selected().is_some() {
+            Span::raw(SELECTION_MARKER).width()
+        } else {
+            0
+        };
+        let row_width = usize::from(list_block.inner(list_area).width).saturating_sub(marker_width);
         let mut items: Vec<_> = self
             .visible
             .iter()
-            .map(|&i| ListItem::new(self.rows[i].title.as_str()))
+            .map(|&i| {
+                let title = self.rows[i].title.as_str();
+                if self.view == View::Available {
+                    let count = self.catalog.skills[i].installations.len();
+                    ListItem::new(available_row(title, count, row_width))
+                } else {
+                    ListItem::new(title)
+                }
+            })
             .collect();
         if items.is_empty() {
             items.push(ListItem::new(if self.query.is_empty() {
@@ -494,8 +511,8 @@ impl App {
             }));
         }
         let list = List::new(items)
-            .block(Block::bordered().title(format!(" {} matches ", self.visible.len())))
-            .highlight_symbol("› ")
+            .block(list_block)
+            .highlight_symbol(SELECTION_MARKER)
             .highlight_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
         frame.render_stateful_widget(list, list_area, &mut self.state);
         let block = Block::bordered().title(" Details · PgUp/PgDn ");
@@ -599,6 +616,32 @@ impl App {
     }
 }
 
+fn available_row(title: &str, count: usize, width: usize) -> Line<'_> {
+    let title = Span::raw(title);
+    let badge = Span::raw(format!("↓ {count}"));
+    let badge_width = badge.width();
+    if badge_width > width {
+        return Line::from(title);
+    }
+
+    let title_budget = width.saturating_sub(badge_width + 1);
+    let mut clipped = String::new();
+    let mut used = 0;
+    for grapheme in title.styled_graphemes(Style::default()) {
+        let size = Span::raw(grapheme.symbol).width();
+        if used + size > title_budget {
+            break;
+        }
+        clipped.push_str(grapheme.symbol);
+        used += size;
+    }
+    Line::from(vec![
+        Span::raw(clipped),
+        Span::raw(" ".repeat(width - badge_width - used)),
+        badge,
+    ])
+}
+
 pub fn safe(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -607,4 +650,38 @@ pub fn safe(text: &str) -> String {
 
 pub fn multiline(text: &str) -> String {
     text.lines().map(safe).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn install_counts_align_with_and_without_selection_highlight() -> Result<()> {
+        let mut terminal = Terminal::new(TestBackend::new(16, 4))?;
+        let mut state = ListState::default().with_selected(Some(0));
+        terminal.draw(|frame| {
+            let list = List::new([
+                available_row("repo:a", 0, 12),
+                available_row("repo:界界界", 12, 12),
+            ])
+            .block(Block::bordered())
+            .highlight_symbol(SELECTION_MARKER);
+            frame.render_stateful_widget(list, frame.area(), &mut state);
+        })?;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(1, 1)].symbol(), "›");
+        assert_eq!(buffer[(12, 1)].symbol(), "↓");
+        assert_eq!(buffer[(14, 1)].symbol(), "0");
+        assert_eq!(buffer[(11, 2)].symbol(), "↓");
+        assert_eq!(buffer[(13, 2)].symbol(), "1");
+        assert_eq!(buffer[(14, 2)].symbol(), "2");
+        Ok(())
+    }
+
+    #[test]
+    fn a_badge_that_cannot_fit_does_not_replace_the_title() {
+        assert_eq!(available_row("repo:a", 12, 3), Line::from("repo:a"));
+    }
 }
