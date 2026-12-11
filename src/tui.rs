@@ -512,9 +512,10 @@ impl App {
                 let skill = &self.catalog.skills[i];
                 use std::fmt::Write;
                 let mut details = format!(
-                    "{}\n{}\nCommit: {}\nInstalled in {} tracked projects\n",
+                    "{}\n{}\nSource path: {}/SKILL.md\nCommit: {}\nInstalled in {} tracked projects\n",
                     safe(&skill.pin.source.id()),
                     safe(&skill.pin.source.url),
+                    safe(&skill.pin.source.path),
                     skill.pin.revision,
                     skill.installations.len()
                 );
@@ -530,9 +531,10 @@ impl App {
                     use std::fmt::Write;
                     let _ = write!(
                         details,
-                        "Source: {}\n{}\nInstalled commit: {}\n",
+                        "Source: {}\n{}\nSource path: {}/SKILL.md\nInstalled commit: {}\n",
                         safe(&pin.source.id()),
                         safe(&pin.source.url),
+                        safe(&pin.source.path),
                         safe(&pin.revision)
                     );
                     if let Some(skill) = self.catalog.find(&pin.source) {

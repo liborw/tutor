@@ -50,7 +50,7 @@ enum Action {
     Status,
     /// Copy an available skill into this project.
     Install {
-        /// Exact ID from search, e.g. community:skills/example.
+        /// Skill ID from search, e.g. community:code-review.
         id: String,
         /// Override the name of the installed directory.
         #[arg(long = "as", value_name = "NAME")]
@@ -155,10 +155,11 @@ fn run() -> Result<()> {
                 print!("{}\t{}", tui::safe(&row.name), row.status(&catalog));
                 if let Some(pin) = row.pin {
                     print!(
-                        "\t{} @ {} ({})",
+                        "\t{} @ {} ({})\tsource path: {}/SKILL.md",
                         tui::safe(&pin.source.id()),
                         tui::safe(&pin.revision),
-                        tui::safe(&pin.source.url)
+                        tui::safe(&pin.source.url),
+                        tui::safe(&pin.source.path)
                     );
                     if let Some(skill) = catalog.find(&pin.source) {
                         print!("\tcached: {}", skill.pin.revision);

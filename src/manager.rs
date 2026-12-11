@@ -20,8 +20,24 @@ pub struct Origin {
 }
 
 impl Origin {
+    fn name(&self) -> &str {
+        if self.path == "." {
+            &self.repo
+        } else {
+            self.path.rsplit('/').next().unwrap()
+        }
+    }
+
     pub fn id(&self) -> String {
-        format!("{}:{}", self.repo, self.path)
+        format!("{}:{}", self.repo, self.name())
+    }
+
+    fn qualified_id(&self) -> String {
+        if self.path == "." {
+            format!("{}:.", self.repo)
+        } else {
+            format!("{}:./{}", self.repo, self.path)
+        }
     }
 }
 
@@ -59,10 +75,32 @@ impl Catalog {
     }
 
     pub fn by_id(&self, id: &str) -> Result<&Skill> {
-        self.skills
-            .iter()
-            .find(|skill| skill.pin.source.id() == id)
-            .with_context(|| format!("Unknown skill '{id}'; use search to list IDs"))
+        let mut matches = self.skills.iter().filter(|skill| {
+            let source = &skill.pin.source;
+            id.split_once(':').is_some_and(|(repo, name)| {
+                repo == source.repo
+                    && if let Some(path) = name.strip_prefix("./") {
+                        source.path == path
+                    } else {
+                        source.name() == name || source.path == name
+                    }
+            })
+        });
+        let first = matches
+            .next()
+            .with_context(|| format!("Unknown skill '{id}'; use search to list IDs"))?;
+        if let Some(second) = matches.next() {
+            let choices = [first, second]
+                .into_iter()
+                .chain(matches)
+                .map(|skill| skill.pin.source.qualified_id())
+                .collect::<Vec<_>>();
+            bail!(
+                "Skill '{id}' is ambiguous; use one of: {}",
+                choices.join(", ")
+            );
+        }
+        Ok(first)
     }
 }
 
@@ -202,8 +240,19 @@ impl Manager {
             }
         }
         catalog.skills.sort_by(|a, b| {
-            (Reverse(a.installations.len()), &a.pin.source)
-                .cmp(&(Reverse(b.installations.len()), &b.pin.source))
+            let (left, right) = (&a.pin.source, &b.pin.source);
+            (
+                Reverse(a.installations.len()),
+                &left.repo,
+                left.name(),
+                &left.path,
+            )
+                .cmp(&(
+                    Reverse(b.installations.len()),
+                    &right.repo,
+                    right.name(),
+                    &right.path,
+                ))
         });
         Ok(catalog)
     }
@@ -277,13 +326,7 @@ impl Manager {
     }
 
     pub fn install(&self, skill: &Skill, name: Option<&str>) -> Result<String> {
-        let source = &skill.pin.source;
-        let default = if source.path == "." {
-            &source.repo
-        } else {
-            source.path.rsplit('/').next().unwrap()
-        };
-        let name = name.unwrap_or(default);
+        let name = name.unwrap_or_else(|| skill.pin.source.name());
         sources::validate_name(name).context("Choose a valid installation name with --as")?;
         let lock = read_lock(&self.project)?;
         ensure!(
@@ -310,7 +353,7 @@ impl Manager {
             .with_context(|| format!("'{name}' is not tracked"))?;
         let skill = catalog
             .find(&pin.source)
-            .with_context(|| format!("Source '{}' unavailable", pin.source.id()))?;
+            .with_context(|| format!("Source '{}' unavailable", pin.source.qualified_id()))?;
         let destination = skills_dir(&self.project)?.join(name);
         let local = local_state(&destination, pin)?;
         ensure!(

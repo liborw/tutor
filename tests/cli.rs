@@ -110,13 +110,10 @@ fn tracks_local_and_upstream_changes_independently() {
     let initial = f.commit();
     f.register();
     assert!(f.run(&["repo", "list"]).contains("test\t"));
-    assert_eq!(
-        f.run(&["search", "WOMBAT", "purple"]),
-        "test:nested/example\n"
-    );
+    assert_eq!(f.run(&["search", "WOMBAT", "purple"]), "test:example\n");
     assert!(f.run(&["search", "wombat", "xyz"]).is_empty());
 
-    f.run(&["install", "test:nested/example", "--as", "custom"]);
+    f.run(&["install", "test:example", "--as", "custom"]);
     let dest = f.project.join(".agents/skills/custom");
     let local_asset = dest.join("scripts/example.txt");
     assert_eq!(fs::read_to_string(&local_asset).unwrap(), "old asset");
@@ -125,7 +122,9 @@ fn tracks_local_and_upstream_changes_independently() {
         f.lock()["skills"]["custom"]["source"]["path"],
         "nested/example"
     );
-    assert!(f.run(&["status"]).contains("clean · upstream unchanged"));
+    let status = f.run(&["status"]);
+    assert!(status.contains("clean · upstream unchanged"));
+    assert!(status.contains("source path: nested/example/SKILL.md"));
 
     write(f.repo.join("unrelated.txt"), "Does not touch the skill");
     let unrelated = f.commit();
@@ -182,19 +181,43 @@ fn discovers_root_skill_and_never_overwrites_an_untracked_install() {
     write(f.repo.join("SKILL.md"), "Root skill");
     f.commit();
     f.register();
-    assert_eq!(f.run(&["search"]), "test:.\n");
+    assert_eq!(f.run(&["search"]), "test:test\n");
 
     let preexisting = f.project.join(".agents/skills/test/SKILL.md");
     write(&preexisting, "My own skill");
     assert!(f.run(&["status"]).contains("test\tuntracked"));
-    assert!(!f.cli(&["install", "test:."]).status.success());
+    assert!(!f.cli(&["install", "test:test"]).status.success());
     assert!(
-        !f.cli(&["install", "test:.", "--as", "../escaped"])
+        !f.cli(&["install", "test:test", "--as", "../escaped"])
             .status
             .success()
     );
     assert_eq!(fs::read_to_string(&preexisting).unwrap(), "My own skill");
     assert!(!f.project.join("skills.lock.json").exists());
+}
+
+#[test]
+fn disambiguates_duplicate_short_ids_without_guessing() {
+    let f = Fixture::new();
+    write(f.repo.join("review/SKILL.md"), "Flat skill");
+    write(f.repo.join("skills/review/SKILL.md"), "Nested skill");
+    f.commit();
+    f.register();
+    assert_eq!(f.run(&["search"]), "test:review\ntest:review\n");
+
+    let failed = f.cli(&["install", "test:review"]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("ambiguous"));
+    assert!(stderr.contains("test:./review"));
+    assert!(stderr.contains("test:./skills/review"));
+    assert!(!f.project.join("skills.lock.json").exists());
+
+    f.run(&["install", "test:./review", "--as", "flat"]);
+    f.run(&["install", "test:skills/review"]);
+    let lock = f.lock();
+    assert_eq!(lock["skills"]["flat"]["source"]["path"], "review");
+    assert_eq!(lock["skills"]["review"]["source"]["path"], "skills/review");
 }
 
 #[test]

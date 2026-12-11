@@ -9,7 +9,7 @@ Build with `cargo build` or install with `cargo install --path .`. Git must be o
 ```sh
 tutor repo add community https://github.com/owner/skills.git  # substitute a real URL or local Git path
 tutor search review checklist
-tutor install community:skills/code-review                   # use an ID printed by search
+tutor install community:code-review                          # use an ID printed by search
 tutor                                                         # open the TUI
 ```
 
@@ -42,7 +42,8 @@ Hiding a skill removes it from Available and normal search across projects that 
 
 ## Installs and change detection
 
-- A skill ID has the form `repository:relative/directory` (`repository:.` for a skill at the root). Installs copy the skill's directory and its supporting regular files into `.agents/skills/<name>/`. Git metadata and symlinks are not copied; submodules are not fetched. Use `tutor install ID --as NAME` to pick a different destination.
+- A skill ID uses your repository alias and the skill's directory name: `community:code-review` for `skills/code-review/SKILL.md`. A root-level skill uses the repository alias as its name (for example, `community:community`). The details pane shows the full repository-relative path. If two skills share a short ID, the CLI lists the exact paths you can use, such as `community:./skills/code-review`.
+- Installs copy the skill's directory and its supporting regular files into `.agents/skills/<name>/`. Git metadata and symlinks are not copied; submodules are not fetched. Use `tutor install ID --as NAME` to pick a different destination.
 - The project-level `skills.lock.json` records each managed installation's source URL, repository name, relative directory, Git commit, and content fingerprint. Use credential helpers or SSH keys rather than embedding secrets in repository URLs recorded in the lock file.
 - `tutor status` and the Installed tab report local and upstream changes independently. The content fingerprint covers the whole copied package, so changes to a supporting file count, but an unrelated repository commit does not. Existing `.agents/skills/` directories with a `SKILL.md` but no lock entry are shown as **untracked**.
 - Upstream status is relative to the **last synced cache**. Run `tutor sync` (or `tutor sync REPO`) to fetch the current default branch. Sync and `tutor repo remove REPO` never change installed skills.
