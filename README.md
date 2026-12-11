@@ -23,6 +23,7 @@ By default, the current directory is the project. Use `--project PATH` to manage
 | `↑` / `↓`, `PgUp` / `PgDn` | Select a row; scroll its preview |
 | `/` | Search as you type; `Enter` keeps the filter, `Esc` clears it |
 | `i` / `u` | Install the selected Available skill / update the selected Installed skill |
+| `d` (Installed) | Uninstall the selected tracked skill; press `y` to confirm or `Esc` to cancel |
 | `a` / `d` (Repositories) | Register a repository (`name URL-or-path`) / unregister the selected repository |
 | `s` | Sync all registered repository caches in the background |
 | `r` | Reload local files and the existing cache without fetching |

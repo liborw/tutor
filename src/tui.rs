@@ -27,6 +27,7 @@ enum Input {
     Search,
     Add(String),
     ConfirmRemove(String),
+    ConfirmUninstall(String),
 }
 
 struct Row {
@@ -242,6 +243,17 @@ impl App {
                 self.input = Input::Browse;
                 return true;
             }
+            Input::ConfirmUninstall(name) => {
+                if key.code == KeyCode::Char('y') {
+                    let result = self
+                        .manager
+                        .uninstall(name)
+                        .map(|()| format!("Uninstalled {name}"));
+                    self.report(result);
+                }
+                self.input = Input::Browse;
+                return true;
+            }
             Input::Search => {
                 match key.code {
                     KeyCode::Enter => self.input = Input::Browse,
@@ -305,6 +317,16 @@ impl App {
             KeyCode::Char('d') if self.view == View::Repositories && self.pending.is_none() => {
                 if let Some(i) = self.selected() {
                     self.input = Input::ConfirmRemove(self.catalog.repos[i].name.clone());
+                }
+            }
+            KeyCode::Char('d') if self.view == View::Installed && self.pending.is_none() => {
+                if let Some(i) = self.selected() {
+                    let skill = &self.installed[i];
+                    if skill.pin.is_some() {
+                        self.input = Input::ConfirmUninstall(skill.name.clone());
+                    } else {
+                        self.message = format!("'{}' is not tracked by tutor", skill.name);
+                    }
                 }
             }
             KeyCode::Char('i') if self.view == View::Available && self.pending.is_none() => {
@@ -390,6 +412,7 @@ impl App {
             Input::ConfirmRemove(name) => {
                 format!("Unregister {name}? [y/N] Installed files will be kept.")
             }
+            Input::ConfirmUninstall(name) => format!("Uninstall [y/N]: {name}"),
         };
         frame.render_widget(Paragraph::new(input), prompt);
         let mut items: Vec<_> = self
@@ -433,7 +456,7 @@ impl App {
         frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: true }), message);
         let action = match self.view {
             View::Available => "i install",
-            View::Installed => "u update",
+            View::Installed => "u update · d uninstall",
             View::Repositories => "a add · d remove",
         };
         frame.render_widget(
