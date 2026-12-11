@@ -91,7 +91,7 @@ fn run() -> Result<()> {
     let data = data_dir
         .or_else(default_data_dir)
         .context("Cannot find a data directory; use --data-dir")?;
-    let manager = Manager::new(project, data)?;
+    let manager = Manager::new(project, data, env::home_dir())?;
     match command.unwrap_or(Action::Tui) {
         Action::Tui => tui::run(manager)?,
         Action::Repo(action) => match action {

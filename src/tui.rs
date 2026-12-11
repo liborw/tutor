@@ -462,6 +462,15 @@ impl App {
                     self.report(result);
                 }
             }
+            KeyCode::Char('I') if self.view == View::Available && self.pending.is_none() => {
+                if let Some(i) = self.selected() {
+                    let result = self
+                        .manager
+                        .install_global(&self.catalog.skills[i])
+                        .map(|name| format!("Installed {name} globally"));
+                    self.report(result);
+                }
+            }
             KeyCode::Char('u') if self.view == View::Installed && self.pending.is_none() => {
                 if let Some(i) = self.selected() {
                     let name = &self.installed[i].name;
@@ -618,9 +627,11 @@ impl App {
         frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: true }), message);
         let action = match self.view {
             View::Available if self.show_hidden => {
-                "i install · d uninstall · h hide/unhide · H exclude hidden"
+                "i install · I global install · d uninstall · h hide/unhide · H exclude hidden"
             }
-            View::Available => "i install · d uninstall · h hide · H show hidden",
+            View::Available => {
+                "i install · I global install · d uninstall · h hide · H show hidden"
+            }
             View::Installed => "u update · d uninstall",
             View::Repositories => "a add · d remove",
         };
@@ -827,13 +838,13 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
 
-    #[test]
-    fn available_tab_uninstalls_only_the_confirmed_local_copy() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+    fn test_manager(temp: &tempfile::TempDir) -> Result<Manager> {
         let repo = temp.path().join("source");
         let project = temp.path().join("project");
+        let home = temp.path().join("home");
         std::fs::create_dir(&repo)?;
         std::fs::create_dir(&project)?;
+        std::fs::create_dir(&home)?;
         std::fs::write(repo.join("SKILL.md"), "Example skill\n")?;
         for args in [
             &["init", "-b", "main"][..],
@@ -860,8 +871,39 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        let manager = Manager::new(project.clone(), temp.path().join("data"))?;
+        let manager = Manager::new(project, temp.path().join("data"), Some(home))?;
         manager.add_repo("example", repo.to_str().unwrap())?;
+        Ok(manager)
+    }
+
+    #[test]
+    fn uppercase_i_installs_to_home_without_touching_the_project() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut app = App::new(test_manager(&temp)?)?;
+        let home = temp.path().join("home");
+        let project = temp.path().join("project");
+        let key = KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT);
+        app.key(key);
+        assert_eq!(app.message, "Installed example globally");
+        let installed = home.join(".agents/skills/example/SKILL.md");
+        assert_eq!(std::fs::read_to_string(&installed)?, "Example skill\n");
+        assert!(home.join(".skills.lock.toml").is_file());
+        assert!(!project.join(".agents").exists());
+        assert!(!project.join(".skills.lock.toml").exists());
+        assert!(!app.rows[0].installed_here);
+
+        std::fs::write(&installed, "Local edit\n")?;
+        app.key(key);
+        assert!(app.message.contains("already tracked"));
+        assert_eq!(std::fs::read_to_string(&installed)?, "Local edit\n");
+        Ok(())
+    }
+
+    #[test]
+    fn available_tab_uninstalls_only_the_confirmed_local_copy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let manager = test_manager(&temp)?;
+        let project = temp.path().join("project");
         let catalog = manager.catalog()?;
         let skill = &catalog.skills[0];
         for name in ["first", "second"] {

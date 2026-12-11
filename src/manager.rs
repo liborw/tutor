@@ -189,11 +189,12 @@ impl RepoAddition {
 pub struct Manager {
     project: PathBuf,
     data: PathBuf,
+    home: Option<PathBuf>,
     pub sources: Sources,
 }
 
 impl Manager {
-    pub fn new(project: PathBuf, data: PathBuf) -> Result<Self> {
+    pub fn new(project: PathBuf, data: PathBuf, home: Option<PathBuf>) -> Result<Self> {
         let project = project
             .canonicalize()
             .with_context(|| format!("Opening project {}", project.display()))?;
@@ -202,6 +203,7 @@ impl Manager {
             project,
             sources: Sources::new(data.clone()),
             data,
+            home,
         })
     }
 
@@ -413,6 +415,16 @@ impl Manager {
         Library::track_project(&self.data, &self.project)?;
         self.write_skill(name, skill, lock, &destination, false)?;
         Ok(name.into())
+    }
+
+    pub fn install_global(&self, skill: &Skill) -> Result<String> {
+        let home = self
+            .home
+            .as_ref()
+            .filter(|home| home.is_absolute())
+            .context("Cannot find a home directory for the global installation")?;
+        let global = Self::new(home.clone(), self.data.clone(), self.home.clone())?;
+        global.install(skill, None)
     }
 
     pub fn update(&self, name: &str, catalog: &Catalog) -> Result<bool> {

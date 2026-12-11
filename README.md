@@ -15,7 +15,13 @@ tutor                                                         # open the TUI
 
 `tutor repo add` prints the number of skills discovered in the new repository and lists their IDs. In the TUI, the Repositories tab shows the same information in the selected repository's details pane. If no skills are found, the repository is not registered or cached.
 
-By default, the current directory is the project. Use `--project PATH` to manage another project. Repository registration and the cache are shared across projects by default (`$XDG_DATA_HOME/tutor`, or `~/.local/share/tutor` when unset; `%LOCALAPPDATA%/tutor` on Windows). Override this with `--data-dir PATH` or `TUTOR_DATA_DIR`.
+By default, the current directory is the project. Use `--project PATH` to manage another project.
+
+## Repository storage
+
+Tutor stores repository names and URLs in `repos.json` and clones repositories into `repos/<name>-<url-hash>/` under its shared data directory. On Linux and macOS, the default checkout location is `~/.local/share/tutor/repos/`; on Windows, it is `%LOCALAPPDATA%\tutor\repos\`. If `XDG_DATA_HOME` is set, the data directory is `$XDG_DATA_HOME/tutor` instead. Use `--data-dir PATH` or set `TUTOR_DATA_DIR` to override it.
+
+The repository cache is shared across projects. Installed skills are separate copies in the project's `.agents/skills/` or, for global installs, `~/.agents/skills/`.
 
 ## Terminal UI
 
@@ -24,7 +30,8 @@ By default, the current directory is the project. Use `--project PATH` to manage
 | `Tab` / `Shift+Tab` | Switch between Available, Installed, and Repositories |
 | `↑` / `↓`, `PgUp` / `PgDn` | Select a row; scroll its preview |
 | `/` | Search as you type; `Enter` keeps the filter, `Esc` clears it |
-| `i` / `u` | Install the selected Available skill / update the selected Installed skill |
+| `i` / `I` (Available) | Install into the current project / install globally into `~/.agents/skills/` |
+| `u` (Installed) | Update the selected installed skill |
 | `h` / `H` (Available) | Hide or unhide the selected skill / toggle whether hidden skills are shown |
 | `d` (Available or Installed) | Uninstall a tracked copy from the current project; use `↑` / `↓` to choose between multiple copies |
 | `a` / `d` (Repositories) | Register a repository (`name URL-or-path`) / unregister the selected repository |
@@ -47,7 +54,7 @@ Hiding a skill removes it from Available and normal search across projects that 
 ## Installs and change detection
 
 - A skill ID uses your repository alias and the skill's directory name: `community:code-review` for `skills/code-review/SKILL.md`. A root-level skill uses the repository alias as its name (for example, `community:community`). The details pane shows the full repository-relative path. If two skills share a short ID, the CLI lists the exact paths you can use, such as `community:./skills/code-review`.
-- Installs copy the skill's directory and its supporting regular files into `.agents/skills/<name>/`. Git metadata and symlinks are not copied; submodules are not fetched. Use `tutor install ID --as NAME` to pick a different destination.
+- Installs copy the skill's directory and its supporting regular files into `.agents/skills/<name>/`. Git metadata and symlinks are not copied; submodules are not fetched. Use `tutor install ID --as NAME` to pick a different directory name. In the Available tab, uppercase `I` installs into `~/.agents/skills/<name>/`, with a separate lock file in your home directory. Open `tutor --project ~` to manage those copies.
 - The project-level `.skills.lock.toml` records each managed installation's source URL, repository name, relative directory, Git commit, and content fingerprint. Tutor migrates the old `skills.lock.json` when it reads the current project's lock and removes the lock file when the last tracked skill is uninstalled. Use credential helpers or SSH keys rather than embedding secrets in repository URLs recorded in the lock file.
 - `tutor status` and the Installed tab report local and upstream changes independently. The content fingerprint covers the whole copied package, so changes to a supporting file count, but an unrelated repository commit does not. Existing `.agents/skills/` directories with a `SKILL.md` but no lock entry are shown as **untracked**.
 - Upstream status is relative to the **last synced cache**. Run `tutor sync` (or `tutor sync REPO`) to fetch the current default branch. Sync and `tutor repo remove REPO` never change installed skills.
