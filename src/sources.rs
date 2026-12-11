@@ -1,0 +1,221 @@
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use tempfile::NamedTempFile;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Repo {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone)]
+pub struct Sources {
+    root: PathBuf,
+}
+
+impl Sources {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub fn list(&self) -> Result<Vec<Repo>> {
+        let repos: Vec<Repo> = load_json(&self.root.join("repos.json"))?;
+        for repo in &repos {
+            validate_name(&repo.name)?;
+        }
+        Ok(repos)
+    }
+
+    pub fn checkout(&self, repo: &Repo) -> PathBuf {
+        // Include the URL so reusing a name for a different source never reuses its checkout.
+        self.root.join("repos").join(format!(
+            "{}-{}",
+            repo.name,
+            blake3::hash(repo.url.as_bytes())
+        ))
+    }
+
+    pub fn add(&self, name: &str, url: &str) -> Result<()> {
+        validate_name(name)?;
+        let mut repos = self.list()?;
+        ensure!(
+            !repos.iter().any(|r| r.name == name),
+            "Repository '{name}' already exists"
+        );
+        let repo = Repo {
+            name: name.into(),
+            url: normalize_url(url)?,
+        };
+        self.sync(&repo)?;
+        repos.push(repo);
+        repos.sort_by(|a, b| a.name.cmp(&b.name));
+        save_json(&self.root.join("repos.json"), &repos)
+    }
+
+    pub fn remove(&self, name: &str) -> Result<()> {
+        let mut repos = self.list()?;
+        let index = repos
+            .iter()
+            .position(|r| r.name == name)
+            .with_context(|| format!("Unknown repository '{name}'"))?;
+        let repo = repos.remove(index);
+        save_json(&self.root.join("repos.json"), &repos)?;
+        match fs::remove_dir_all(self.checkout(&repo)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).context("Repository unregistered, but its cache could not be removed"),
+        }
+    }
+
+    pub fn revision(&self, repo: &Repo) -> Result<String> {
+        checkout_git(&self.checkout(repo), &["rev-parse", "--verify", "HEAD"])
+    }
+
+    pub fn sync(&self, repo: &Repo) -> Result<()> {
+        let path = self.checkout(repo);
+        (|| -> Result<()> {
+            if path.exists() {
+                // The cache mirrors the remote default branch, including rewinds and rebases.
+                checkout_git(
+                    &path,
+                    &[
+                        "fetch",
+                        "--no-tags",
+                        "--no-recurse-submodules",
+                        "origin",
+                        "HEAD",
+                    ],
+                )?;
+                checkout_git(
+                    &path,
+                    &["reset", "--hard", "--no-recurse-submodules", "FETCH_HEAD"],
+                )?;
+            } else {
+                let parent = path.parent().unwrap();
+                fs::create_dir_all(parent)?;
+                let temp = tempfile::tempdir_in(parent)?;
+                git(
+                    temp.path(),
+                    false,
+                    &[
+                        "clone",
+                        "--no-local",
+                        "--single-branch",
+                        "--no-tags",
+                        "--",
+                        &repo.url,
+                        "checkout",
+                    ],
+                )?;
+                fs::rename(temp.path().join("checkout"), path)?;
+            }
+            Ok(())
+        })()
+        .with_context(|| format!("Syncing repository '{}'", repo.name))
+    }
+}
+
+fn checkout_git(cwd: &Path, args: &[&str]) -> Result<String> {
+    ensure!(
+        cwd.symlink_metadata()?.is_dir() && cwd.join(".git").symlink_metadata()?.is_dir(),
+        "{} is not a cache checkout",
+        cwd.display()
+    );
+    git(cwd, true, args)
+}
+
+fn git(cwd: &Path, checkout: bool, args: &[&str]) -> Result<String> {
+    let mut command = Command::new("git");
+    command.args([
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.file.allow=always",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.http.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
+        "-c",
+        "core.hooksPath=",
+    ]);
+    if checkout {
+        command.args(["--git-dir=.git", "--work-tree=."]);
+    }
+    let output = command
+        .current_dir(cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .context("Running Git (is it installed?)")?;
+    if !output.status.success() {
+        bail!(
+            "git {}: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+pub fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 120
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+        "Invalid name '{name}': use letters, numbers, '-' or '_', starting with a letter or number (max 120 bytes)"
+    );
+    Ok(())
+}
+
+fn normalize_url(url: &str) -> Result<String> {
+    ensure!(!url.trim().is_empty(), "Repository URL is empty");
+    let path = Path::new(url);
+    if path.exists() || path.is_absolute() || !url.contains(':') {
+        return path
+            .canonicalize()
+            .with_context(|| format!("Opening local repository '{url}'"))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Repository path is not UTF-8"));
+    }
+    Ok(url.into())
+}
+
+pub fn load_json<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    match fs::File::open(path) {
+        Ok(file) => serde_json::from_reader(io::BufReader::new(file))
+            .with_context(|| format!("Reading {}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e).with_context(|| format!("Opening {}", path.display())),
+    }
+}
+
+pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    use io::Write;
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut temp, value)?;
+    writeln!(temp)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .with_context(|| format!("Writing {}", path.display()))?;
+    Ok(())
+}

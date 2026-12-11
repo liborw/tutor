@@ -1,0 +1,188 @@
+mod manager;
+mod package;
+mod sources;
+mod tui;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use manager::{Manager, matches, searchable};
+use std::{env, path::PathBuf};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Browse and manage project agent skills from Git repositories"
+)]
+struct Cli {
+    /// Existing project directory (defaults to the current directory).
+    #[arg(long, global = true, default_value = ".")]
+    project: PathBuf,
+    /// Repository configuration/cache directory.
+    #[arg(long, global = true, env = "TUTOR_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Action>,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Open the terminal UI (also the default).
+    Tui,
+    /// Manage Git repository sources.
+    #[command(subcommand)]
+    Repo(RepoAction),
+    /// Refresh cached repositories without changing installations.
+    Sync { name: Option<String> },
+    /// List available skills; optionally search all of SKILL.md.
+    Search { query: Vec<String> },
+    /// List installed skills and show local and cached upstream changes.
+    Status,
+    /// Copy an available skill into this project.
+    Install {
+        /// Exact ID from search, e.g. community:skills/example.
+        id: String,
+        /// Override the name of the installed directory.
+        #[arg(long = "as", value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// Update one tracked skill from the cache, preserving local modifications.
+    Update { name: String },
+    /// Remove one tracked skill if it has no local modifications.
+    Uninstall { name: String },
+}
+
+#[derive(Subcommand)]
+enum RepoAction {
+    /// Clone and register a repository (URL or local Git path).
+    Add { name: String, url: String },
+    /// List registered repositories.
+    List,
+    /// Unregister a repository without touching installed skills.
+    Remove { name: String },
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", tui::multiline(&format!("{error:#}")));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let Cli {
+        project,
+        data_dir,
+        command,
+    } = Cli::parse();
+    let data = data_dir
+        .or_else(default_data_dir)
+        .context("Cannot find a data directory; use --data-dir")?;
+    let manager = Manager::new(project, data)?;
+    match command.unwrap_or(Action::Tui) {
+        Action::Tui => tui::run(manager)?,
+        Action::Repo(action) => match action {
+            RepoAction::Add { name, url } => {
+                manager.sources.add(&name, &url)?;
+                println!("Added {name}");
+            }
+            RepoAction::List => {
+                for repo in manager.sources.list()? {
+                    println!("{}\t{}", repo.name, tui::safe(&repo.url));
+                }
+            }
+            RepoAction::Remove { name } => {
+                manager.sources.remove(&name)?;
+                println!("Removed {name} (installed skills were not changed)");
+            }
+        },
+        Action::Sync { name } => {
+            let errors = manager.sync(name.as_deref())?;
+            if !errors.is_empty() {
+                bail!(
+                    "Some repositories could not be synced:\n{}",
+                    errors.join("\n")
+                );
+            }
+            println!("Repository cache is up to date (installed skills were not changed)");
+        }
+        Action::Search { query } => {
+            let catalog = open_catalog(&manager)?;
+            let query = query.join(" ").to_lowercase();
+            for skill in catalog.skills {
+                let id = skill.pin.source.id();
+                if matches(
+                    &searchable(&[&id, &skill.pin.source.url, &skill.text]),
+                    &query,
+                ) {
+                    println!("{}", tui::safe(&id));
+                }
+            }
+        }
+        Action::Status => {
+            let catalog = open_catalog(&manager)?;
+            for row in manager.installed()? {
+                print!("{}\t{}", tui::safe(&row.name), row.status(&catalog));
+                if let Some(pin) = row.pin {
+                    print!(
+                        "\t{} @ {} ({})",
+                        tui::safe(&pin.source.id()),
+                        tui::safe(&pin.revision),
+                        tui::safe(&pin.source.url)
+                    );
+                    if let Some(skill) = catalog.find(&pin.source) {
+                        print!("\tcached: {}", skill.pin.revision);
+                    }
+                }
+                println!();
+            }
+        }
+        Action::Install { id, name } => {
+            let catalog = open_catalog(&manager)?;
+            let skill = catalog
+                .skills
+                .iter()
+                .find(|skill| skill.pin.source.id() == id)
+                .with_context(|| format!("Unknown skill '{id}'; use search to list IDs"))?;
+            let name = manager.install(skill, name.as_deref())?;
+            println!("Installed {name}");
+        }
+        Action::Update { name } => {
+            let catalog = open_catalog(&manager)?;
+            if manager.update(&name, &catalog)? {
+                println!("Updated {name}");
+            } else {
+                println!("{name} already matches its cached source");
+            }
+        }
+        Action::Uninstall { name } => {
+            manager.uninstall(&name)?;
+            println!("Uninstalled {name}");
+        }
+    }
+    Ok(())
+}
+
+fn open_catalog(manager: &Manager) -> Result<manager::Catalog> {
+    let catalog = manager.catalog()?;
+    for warning in &catalog.warnings {
+        eprintln!("Warning: {}", tui::safe(warning));
+    }
+    Ok(catalog)
+}
+
+fn default_data_dir() -> Option<PathBuf> {
+    env::var_os("XDG_DATA_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            if cfg!(windows) {
+                env::var_os("LOCALAPPDATA").map(PathBuf::from)
+            } else {
+                env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            }
+        })
+        .map(|path| path.join("tutor"))
+}

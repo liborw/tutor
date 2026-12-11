@@ -1,0 +1,506 @@
+use crate::manager::{Catalog, Installed, Manager, matches, searchable};
+use anyhow::{Result, ensure};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{
+    DefaultTerminal, Frame,
+    layout::{Constraint, Layout},
+    style::{Color, Modifier, Style},
+    widgets::{Block, List, ListItem, ListState, Paragraph, Tabs, Wrap},
+};
+use std::{
+    io::{IsTerminal, stdin, stdout},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Available,
+    Installed,
+    Repositories,
+}
+
+#[derive(Default)]
+enum Input {
+    #[default]
+    Browse,
+    Search,
+    Add(String),
+    ConfirmRemove(String),
+}
+
+struct Row {
+    title: String,
+    index: String,
+}
+
+struct App {
+    manager: Manager,
+    catalog: Catalog,
+    installed: Vec<Installed>,
+    view: View,
+    rows: Vec<Row>,
+    visible: Vec<usize>,
+    state: ListState,
+    input: Input,
+    query: String,
+    scroll: u16,
+    message: String,
+    pending: Option<JoinHandle<Result<String>>>,
+}
+
+pub fn run(manager: Manager) -> Result<()> {
+    ensure!(
+        stdin().is_terminal() && stdout().is_terminal(),
+        "The TUI needs an interactive terminal; try `tutor --help` for CLI commands"
+    );
+    let catalog = manager.catalog()?;
+    let installed = manager.installed()?;
+    let mut app = App {
+        manager,
+        catalog,
+        installed,
+        view: View::Available,
+        rows: vec![],
+        visible: vec![],
+        state: ListState::default(),
+        input: Input::default(),
+        query: String::new(),
+        scroll: 0,
+        message: String::new(),
+        pending: None,
+    };
+    app.rebuild();
+    let mut terminal = ratatui::try_init()?;
+    let result = app.run(&mut terminal);
+    let restored = ratatui::try_restore();
+    result?;
+    restored?;
+    Ok(())
+}
+
+impl App {
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        loop {
+            if self.pending.as_ref().is_some_and(JoinHandle::is_finished) {
+                let worker = self.pending.take().unwrap();
+                let result = worker.join().unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!("Repository operation stopped unexpectedly"))
+                });
+                self.report(result);
+            }
+            terminal.draw(|frame| self.draw(frame))?;
+            if self.pending.is_some() && !event::poll(Duration::from_millis(100))? {
+                continue;
+            }
+            if let Event::Key(key) = event::read()?
+                && key.kind != KeyEventKind::Release
+                && !self.key(key)
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        let catalog = self.manager.catalog()?;
+        let installed = self.manager.installed()?;
+        self.catalog = catalog;
+        self.installed = installed;
+        self.rebuild();
+        Ok(())
+    }
+
+    fn report(&mut self, result: Result<String>) {
+        let reload = self.reload();
+        self.message = match (result, reload) {
+            (Ok(message), Ok(())) => message,
+            (Err(error), Ok(())) => format!("{error:#}"),
+            (Ok(message), Err(error)) => format!("{message}; reload failed: {error:#}"),
+            (Err(error), Err(reload)) => format!("{error:#}; reload failed: {reload:#}"),
+        };
+    }
+
+    fn rebuild(&mut self) {
+        self.rows = match self.view {
+            View::Available => self
+                .catalog
+                .skills
+                .iter()
+                .map(|skill| {
+                    let title = skill.pin.source.id();
+                    let index = searchable(&[&title, &skill.pin.source.url, &skill.text]);
+                    Row {
+                        title: safe(&title),
+                        index,
+                    }
+                })
+                .collect(),
+            View::Installed => self
+                .installed
+                .iter()
+                .map(|installed| {
+                    let status = installed.status(&self.catalog);
+                    let source = installed
+                        .pin
+                        .as_ref()
+                        .map(|pin| pin.source.id())
+                        .unwrap_or_default();
+                    let url = installed
+                        .pin
+                        .as_ref()
+                        .map_or("", |pin| pin.source.url.as_str());
+                    let index =
+                        searchable(&[&installed.name, &status, &installed.text, &source, url]);
+                    Row {
+                        title: format!("{}  [{status}]", safe(&installed.name)),
+                        index,
+                    }
+                })
+                .collect(),
+            View::Repositories => self
+                .catalog
+                .repos
+                .iter()
+                .map(|repo| Row {
+                    title: format!("{}  {}", repo.name, safe(&repo.url)),
+                    index: searchable(&[&repo.name, &repo.url]),
+                })
+                .collect(),
+        };
+        self.filter();
+    }
+
+    fn filter(&mut self) {
+        let query = self.query.to_lowercase();
+        self.visible = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| matches(&row.index, &query).then_some(i))
+            .collect();
+        self.state = ListState::default().with_selected((!self.visible.is_empty()).then_some(0));
+        self.scroll = 0;
+    }
+
+    fn switch(&mut self, view: View) {
+        self.view = view;
+        self.query.clear();
+        self.rebuild();
+    }
+
+    fn selected(&self) -> Option<usize> {
+        self.state
+            .selected()
+            .and_then(|i| self.visible.get(i))
+            .copied()
+    }
+
+    fn key(&mut self, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        match &mut self.input {
+            Input::Add(buffer) => {
+                match key.code {
+                    KeyCode::Esc => self.input = Input::Browse,
+                    KeyCode::Backspace => {
+                        buffer.pop();
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() => buffer.push(ch),
+                    KeyCode::Enter => {
+                        let value = buffer.trim();
+                        if let Some((name, url)) = value.split_once(char::is_whitespace)
+                            && !url.trim().is_empty()
+                        {
+                            let (name, url) = (name.to_owned(), url.trim().to_owned());
+                            let sources = self.manager.sources.clone();
+                            self.pending = Some(thread::spawn(move || {
+                                sources.add(&name, &url)?;
+                                Ok(format!("Added {name}"))
+                            }));
+                            self.message = "Cloning repository…".into();
+                            self.input = Input::Browse;
+                        } else {
+                            self.message =
+                                "Enter a repository name followed by a URL or Git path".into();
+                        }
+                    }
+                    _ => (),
+                }
+                return true;
+            }
+            Input::ConfirmRemove(name) => {
+                if key.code == KeyCode::Char('y') {
+                    let result = self
+                        .manager
+                        .sources
+                        .remove(name)
+                        .map(|()| format!("Removed {name}; installations were not changed"));
+                    self.report(result);
+                }
+                self.input = Input::Browse;
+                return true;
+            }
+            Input::Search => {
+                match key.code {
+                    KeyCode::Enter => self.input = Input::Browse,
+                    KeyCode::Esc => {
+                        self.input = Input::Browse;
+                        self.query.clear();
+                        self.filter();
+                    }
+                    KeyCode::Backspace => {
+                        self.query.pop();
+                        self.filter();
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() => {
+                        self.query.push(ch);
+                        self.filter();
+                    }
+                    _ => self.navigate(key.code),
+                }
+                return true;
+            }
+            Input::Browse => (),
+        }
+        match key.code {
+            KeyCode::Char('q') => return false,
+            KeyCode::Tab | KeyCode::Right => self.switch(match self.view {
+                View::Available => View::Installed,
+                View::Installed => View::Repositories,
+                View::Repositories => View::Available,
+            }),
+            KeyCode::BackTab | KeyCode::Left => self.switch(match self.view {
+                View::Available => View::Repositories,
+                View::Installed => View::Available,
+                View::Repositories => View::Installed,
+            }),
+            KeyCode::Char('/') => self.input = Input::Search,
+            KeyCode::Esc => {
+                self.query.clear();
+                self.filter();
+            }
+            KeyCode::Char('r') if self.pending.is_none() => {
+                self.report(Ok("Reloaded local files and repository cache".into()))
+            }
+            KeyCode::Char('s') if self.pending.is_none() => {
+                let repos = self.catalog.repos.clone();
+                let sources = self.manager.sources.clone();
+                self.message = "Syncing registered repositories…".into();
+                self.pending = Some(thread::spawn(move || {
+                    let errors: Vec<_> = repos
+                        .iter()
+                        .filter_map(|repo| {
+                            sources.sync(repo).err().map(|error| format!("{error:#}"))
+                        })
+                        .collect();
+                    ensure!(errors.is_empty(), "{}", errors.join("; "));
+                    Ok("Repositories synced; installed files were not changed".into())
+                }));
+            }
+            KeyCode::Char('a') if self.view == View::Repositories && self.pending.is_none() => {
+                self.input = Input::Add(String::new())
+            }
+            KeyCode::Char('d') if self.view == View::Repositories && self.pending.is_none() => {
+                if let Some(i) = self.selected() {
+                    self.input = Input::ConfirmRemove(self.catalog.repos[i].name.clone());
+                }
+            }
+            KeyCode::Char('i') if self.view == View::Available && self.pending.is_none() => {
+                if let Some(i) = self.selected() {
+                    let result = self
+                        .manager
+                        .install(&self.catalog.skills[i], None)
+                        .map(|name| format!("Installed {name}"));
+                    self.report(result);
+                }
+            }
+            KeyCode::Char('u') if self.view == View::Installed && self.pending.is_none() => {
+                if let Some(i) = self.selected() {
+                    let name = &self.installed[i].name;
+                    let result = self.manager.update(name, &self.catalog).map(|updated| {
+                        if updated {
+                            format!("Updated {name}")
+                        } else {
+                            format!("{name} already matches its cached source")
+                        }
+                    });
+                    self.report(result);
+                }
+            }
+            _ => self.navigate(key.code),
+        }
+        true
+    }
+
+    fn navigate(&mut self, key: KeyCode) {
+        let Some(i) = self.state.selected() else {
+            return;
+        };
+        let last = self.visible.len() - 1;
+        let next = match key {
+            KeyCode::Up => i.saturating_sub(1),
+            KeyCode::Down => (i + 1).min(last),
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            KeyCode::PageUp => {
+                self.scroll = self.scroll.saturating_sub(10);
+                return;
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_add(10);
+                return;
+            }
+            _ => return,
+        };
+        if next != i {
+            self.state.select(Some(next));
+            self.scroll = 0;
+        }
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let [header, prompt, body, message, keys] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(2),
+            Constraint::Length(2),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+        let [list_area, detail_area] =
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .areas(body);
+        let tabs = Tabs::new([
+            format!("Available ({})", self.catalog.skills.len()),
+            format!("Installed ({})", self.installed.len()),
+            format!("Repositories ({})", self.catalog.repos.len()),
+        ])
+        .select(self.view as usize)
+        .highlight_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+        frame.render_widget(tabs, header);
+        let input = match &self.input {
+            Input::Browse => format!("/ Search: {}", safe(&self.query)),
+            Input::Search => format!(
+                "/ Search: {}▏  (Enter: keep, Esc: clear)",
+                safe(&self.query)
+            ),
+            Input::Add(buffer) => format!("Add <name> <URL or Git path>: {}▏", safe(buffer)),
+            Input::ConfirmRemove(name) => {
+                format!("Unregister {name}? [y/N] Installed files will be kept.")
+            }
+        };
+        frame.render_widget(Paragraph::new(input), prompt);
+        let mut items: Vec<_> = self
+            .visible
+            .iter()
+            .map(|&i| ListItem::new(self.rows[i].title.as_str()))
+            .collect();
+        if items.is_empty() {
+            items.push(ListItem::new(if self.query.is_empty() {
+                "No entries yet"
+            } else {
+                "No matches"
+            }));
+        }
+        let list = List::new(items)
+            .block(Block::bordered().title(format!(" {} matches ", self.visible.len())))
+            .highlight_symbol("› ")
+            .highlight_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+        frame.render_stateful_widget(list, list_area, &mut self.state);
+        let block = Block::bordered().title(" Details · PgUp/PgDn ");
+        let content = block.inner(detail_area);
+        let preview = Paragraph::new(self.preview()).wrap(Wrap { trim: false });
+        if self.scroll > 0 {
+            let max_scroll = preview
+                .line_count(content.width)
+                .saturating_sub(usize::from(content.height))
+                .min(usize::from(u16::MAX)) as u16;
+            self.scroll = self.scroll.min(max_scroll);
+        }
+        frame.render_widget(block, detail_area);
+        frame.render_widget(preview.scroll((self.scroll, 0)), content);
+        let hint = if !self.message.is_empty() {
+            safe(&self.message)
+        } else if let Some(warning) = self.catalog.warnings.first() {
+            format!("Catalog warning: {}", safe(warning))
+        } else if self.catalog.repos.is_empty() {
+            "To get started, open Repositories and press a to add a Git source.".into()
+        } else {
+            "Upstream status compares against the last synced cache.".into()
+        };
+        frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: true }), message);
+        let action = match self.view {
+            View::Available => "i install",
+            View::Installed => "u update",
+            View::Repositories => "a add · d remove",
+        };
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Tab switch · ↑↓ select · / search · {action} · s sync · r reload · q quit"
+            )),
+            keys,
+        );
+    }
+
+    fn preview(&self) -> String {
+        let Some(i) = self.selected() else {
+            return String::new();
+        };
+        match self.view {
+            View::Available => {
+                let skill = &self.catalog.skills[i];
+                format!(
+                    "{}\n{}\nCommit: {}\n\n{}",
+                    safe(&skill.pin.source.id()),
+                    safe(&skill.pin.source.url),
+                    skill.pin.revision,
+                    multiline(&skill.text)
+                )
+            }
+            View::Installed => {
+                let row = &self.installed[i];
+                let mut details = format!("{}\n{}\n", safe(&row.name), row.status(&self.catalog));
+                if let Some(pin) = &row.pin {
+                    use std::fmt::Write;
+                    let _ = write!(
+                        details,
+                        "Source: {}\n{}\nInstalled commit: {}\n",
+                        safe(&pin.source.id()),
+                        safe(&pin.source.url),
+                        safe(&pin.revision)
+                    );
+                    if let Some(skill) = self.catalog.find(&pin.source) {
+                        let _ = writeln!(details, "Cached commit: {}", skill.pin.revision);
+                    }
+                }
+                format!("{details}\n{}", multiline(&row.text))
+            }
+            View::Repositories => {
+                let repo = &self.catalog.repos[i];
+                let count = self
+                    .catalog
+                    .skills
+                    .iter()
+                    .filter(|skill| skill.pin.source.repo == repo.name)
+                    .count();
+                format!(
+                    "{}\n{}\n{count} skills in the cache",
+                    repo.name,
+                    safe(&repo.url)
+                )
+            }
+        }
+    }
+}
+
+pub fn safe(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+pub fn multiline(text: &str) -> String {
+    text.lines().map(safe).collect::<Vec<_>>().join("\n")
+}

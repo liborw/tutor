@@ -1,0 +1,220 @@
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+struct Fixture {
+    root: tempfile::TempDir,
+    project: PathBuf,
+    repo: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let repo = root.path().join("source repo");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&repo).unwrap();
+        let this = Self {
+            root,
+            project,
+            repo,
+        };
+        this.git(&["init", "-b", "main"]);
+        this
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        successful(
+            Command::new("git")
+                .current_dir(&self.repo)
+                .args([
+                    "-c",
+                    "user.name=Tutor Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=",
+                ])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    }
+
+    fn commit(&self) -> String {
+        self.git(&["add", "."]);
+        self.git(&["commit", "-m", "Test snapshot"]);
+        self.git(&["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_tutor"))
+            .arg("--project")
+            .arg(&self.project)
+            .arg("--data-dir")
+            .arg(self.root.path().join("cache"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        successful(self.cli(args))
+    }
+
+    fn register(&self) {
+        self.run(&["repo", "add", "test", self.repo.to_str().unwrap()]);
+    }
+
+    fn lock(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.project.join("skills.lock.json")).unwrap()).unwrap()
+    }
+}
+
+fn successful(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn write(path: impl AsRef<Path>, content: &str) {
+    let path = path.as_ref();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+#[test]
+fn tracks_local_and_upstream_changes_independently() {
+    let f = Fixture::new();
+    let manifest = f.repo.join("nested/example/SKILL.md");
+    let asset = f.repo.join("nested/example/scripts/example.txt");
+    write(
+        &manifest,
+        "# Example\n\nInstructions for a Purple Wombat.\n",
+    );
+    write(&asset, "old asset");
+    write(f.repo.join("other/SKILL.md"), "No match");
+    let initial = f.commit();
+    f.register();
+    assert!(f.run(&["repo", "list"]).contains("test\t"));
+    assert_eq!(
+        f.run(&["search", "WOMBAT", "purple"]),
+        "test:nested/example\n"
+    );
+    assert!(f.run(&["search", "wombat", "xyz"]).is_empty());
+
+    f.run(&["install", "test:nested/example", "--as", "custom"]);
+    let dest = f.project.join(".agents/skills/custom");
+    let local_asset = dest.join("scripts/example.txt");
+    assert_eq!(fs::read_to_string(&local_asset).unwrap(), "old asset");
+    assert_eq!(f.lock()["skills"]["custom"]["revision"], initial);
+    assert_eq!(
+        f.lock()["skills"]["custom"]["source"]["path"],
+        "nested/example"
+    );
+    assert!(f.run(&["status"]).contains("clean · upstream unchanged"));
+
+    write(f.repo.join("unrelated.txt"), "Does not touch the skill");
+    let unrelated = f.commit();
+    f.run(&["sync", "test"]);
+    let status = f.run(&["status"]);
+    assert!(status.contains("clean · upstream unchanged"));
+    assert!(status.contains(&format!("cached: {unrelated}")));
+
+    write(&asset, "new asset");
+    let updated = f.commit();
+    write(&local_asset, "local edit");
+    assert!(
+        f.run(&["status"])
+            .contains("local changes · upstream unchanged")
+    );
+    f.run(&["sync"]);
+    assert!(
+        f.run(&["status"])
+            .contains("local changes · upstream changed")
+    );
+    assert!(!f.cli(&["update", "custom"]).status.success());
+    assert!(!f.cli(&["uninstall", "custom"]).status.success());
+    assert_eq!(fs::read_to_string(&local_asset).unwrap(), "local edit");
+    assert_eq!(f.lock()["skills"]["custom"]["revision"], initial);
+
+    write(&local_asset, "old asset");
+    f.run(&["update", "custom"]);
+    assert_eq!(fs::read_to_string(&local_asset).unwrap(), "new asset");
+    assert_eq!(f.lock()["skills"]["custom"]["revision"], updated);
+    assert!(f.run(&["status"]).contains("clean · upstream unchanged"));
+
+    f.git(&["reset", "--hard", &initial]);
+    f.run(&["sync"]);
+    assert!(f.run(&["status"]).contains("clean · upstream changed"));
+    fs::remove_dir_all(&dest).unwrap();
+    assert!(
+        f.run(&["status"])
+            .contains("missing locally · upstream changed")
+    );
+    f.run(&["update", "custom"]);
+    assert_eq!(fs::read_to_string(&local_asset).unwrap(), "old asset");
+
+    f.run(&["repo", "remove", "test"]);
+    assert!(f.run(&["status"]).contains("clean · source unavailable"));
+    assert!(dest.exists());
+    f.run(&["uninstall", "custom"]);
+    assert!(!dest.exists());
+    assert!(f.run(&["status"]).is_empty());
+}
+
+#[test]
+fn discovers_root_skill_and_never_overwrites_an_untracked_install() {
+    let f = Fixture::new();
+    write(f.repo.join("SKILL.md"), "Root skill");
+    f.commit();
+    f.register();
+    assert_eq!(f.run(&["search"]), "test:.\n");
+
+    let preexisting = f.project.join(".agents/skills/test/SKILL.md");
+    write(&preexisting, "My own skill");
+    assert!(f.run(&["status"]).contains("test\tuntracked"));
+    assert!(!f.cli(&["install", "test:."]).status.success());
+    assert!(
+        !f.cli(&["install", "test:.", "--as", "../escaped"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&preexisting).unwrap(), "My own skill");
+    assert!(!f.project.join("skills.lock.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinked_install_paths_and_detects_added_links() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    write(f.repo.join("SKILL.md"), "Root skill");
+    symlink("SKILL.md", f.repo.join("link")).unwrap();
+    f.commit();
+    f.register();
+
+    let agents = f.project.join(".agents");
+    symlink(&f.repo, &agents).unwrap();
+    assert!(!f.cli(&["install", "test:."]).status.success());
+    assert!(!f.repo.join("skills").exists());
+    fs::remove_file(agents).unwrap();
+
+    f.run(&["install", "test:."]);
+    let link = f.project.join(".agents/skills/test/link");
+    assert!(link.symlink_metadata().is_err());
+    symlink("absent", link).unwrap();
+    assert!(
+        f.run(&["status"])
+            .contains("local changes · upstream unchanged")
+    );
+}

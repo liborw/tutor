@@ -1,0 +1,41 @@
+# tutor
+
+`tutor` is a terminal UI and command-line tool for managing project agent skills from Git repositories. It discovers directories containing `SKILL.md`, previews the instructions, and searches the entire document (not just the title or front matter).
+
+## Quick start
+
+Build with `cargo build` or install with `cargo install --path .`. Git must be on your `PATH`.
+
+```sh
+tutor repo add community https://github.com/owner/skills.git  # substitute a real URL or local Git path
+tutor search review checklist
+tutor install community:skills/code-review                   # use an ID printed by search
+tutor                                                         # open the TUI
+```
+
+By default, the current directory is the project. Use `--project PATH` to manage another project. Repository registration and the cache are shared across projects by default (`$XDG_DATA_HOME/tutor`, or `~/.local/share/tutor` when unset; `%LOCALAPPDATA%/tutor` on Windows). Override this with `--data-dir PATH` or `TUTOR_DATA_DIR`.
+
+## Terminal UI
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `Shift+Tab` | Switch between Available, Installed, and Repositories |
+| `↑` / `↓`, `PgUp` / `PgDn` | Select a row; scroll its preview |
+| `/` | Search as you type; `Enter` keeps the filter, `Esc` clears it |
+| `i` / `u` | Install the selected Available skill / update the selected Installed skill |
+| `a` / `d` (Repositories) | Register a repository (`name URL-or-path`) / unregister the selected repository |
+| `s` | Sync all registered repository caches in the background |
+| `r` | Reload local files and the existing cache without fetching |
+| `q` | Quit |
+
+Search is case-insensitive, and all whitespace-separated terms must appear somewhere in the row's searchable text. For skills this includes the full `SKILL.md`. The TUI indexes that text in memory so typing does not rescan files or contact Git.
+
+## Installs and change detection
+
+- A skill ID has the form `repository:relative/directory` (`repository:.` for a skill at the root). Installs copy the skill's directory and its supporting regular files into `.agents/skills/<name>/`. Git metadata and symlinks are not copied; submodules are not fetched. Use `tutor install ID --as NAME` to pick a different destination.
+- The project-level `skills.lock.json` records each managed installation's source URL, repository name, relative directory, Git commit, and content fingerprint. Use credential helpers or SSH keys rather than embedding secrets in repository URLs recorded in the lock file.
+- `tutor status` and the Installed tab report local and upstream changes independently. The content fingerprint covers the whole copied package, so changes to a supporting file count, but an unrelated repository commit does not. Existing `.agents/skills/` directories with a `SKILL.md` but no lock entry are shown as **untracked**.
+- Upstream status is relative to the **last synced cache**. Run `tutor sync` (or `tutor sync REPO`) to fetch the current default branch. Sync and `tutor repo remove REPO` never change installed skills.
+- Run `tutor update NAME` to apply the cached version to a clean installation or restore a missing one. Updates and `tutor uninstall NAME` refuse to overwrite or delete local edits. To accept an update while keeping those edits, move the edited directory aside first, then update and reapply the changes you want.
+
+Run `tutor --help` for all commands.
