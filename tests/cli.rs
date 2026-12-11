@@ -1,4 +1,3 @@
-use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -76,8 +75,9 @@ impl Fixture {
         self.run(&["repo", "add", "test", self.repo.to_str().unwrap()]);
     }
 
-    fn lock(&self) -> Value {
-        serde_json::from_slice(&fs::read(self.project.join("skills.lock.json")).unwrap()).unwrap()
+    fn lock(&self) -> toml::Value {
+        toml::from_str(&fs::read_to_string(self.project.join(".skills.lock.toml")).unwrap())
+            .unwrap()
     }
 }
 
@@ -153,10 +153,13 @@ fn tracks_local_and_upstream_changes_independently() {
     let dest = f.project.join(".agents/skills/custom");
     let local_asset = dest.join("scripts/example.txt");
     assert_eq!(fs::read_to_string(&local_asset).unwrap(), "old asset");
-    assert_eq!(f.lock()["skills"]["custom"]["revision"], initial);
     assert_eq!(
-        f.lock()["skills"]["custom"]["source"]["path"],
-        "nested/example"
+        f.lock()["skills"]["custom"]["revision"].as_str(),
+        Some(initial.as_str())
+    );
+    assert_eq!(
+        f.lock()["skills"]["custom"]["source"]["path"].as_str(),
+        Some("nested/example")
     );
     let status = f.run(&["status"]);
     assert!(status.contains("clean · upstream unchanged"));
@@ -184,12 +187,18 @@ fn tracks_local_and_upstream_changes_independently() {
     assert!(!f.cli(&["update", "custom"]).status.success());
     assert!(!f.cli(&["uninstall", "custom"]).status.success());
     assert_eq!(fs::read_to_string(&local_asset).unwrap(), "local edit");
-    assert_eq!(f.lock()["skills"]["custom"]["revision"], initial);
+    assert_eq!(
+        f.lock()["skills"]["custom"]["revision"].as_str(),
+        Some(initial.as_str())
+    );
 
     write(&local_asset, "old asset");
     f.run(&["update", "custom"]);
     assert_eq!(fs::read_to_string(&local_asset).unwrap(), "new asset");
-    assert_eq!(f.lock()["skills"]["custom"]["revision"], updated);
+    assert_eq!(
+        f.lock()["skills"]["custom"]["revision"].as_str(),
+        Some(updated.as_str())
+    );
     assert!(f.run(&["status"]).contains("clean · upstream unchanged"));
 
     f.git(&["reset", "--hard", &initial]);
@@ -208,7 +217,32 @@ fn tracks_local_and_upstream_changes_independently() {
     assert!(dest.exists());
     f.run(&["uninstall", "custom"]);
     assert!(!dest.exists());
+    assert!(!f.project.join(".skills.lock.toml").exists());
     assert!(f.run(&["status"]).is_empty());
+}
+
+#[test]
+fn migrates_legacy_lock_and_removes_it_after_uninstalling_the_last_missing_skill() {
+    let f = Fixture::new();
+    write(f.repo.join("SKILL.md"), "Root skill");
+    f.commit();
+    f.register();
+    f.run(&["install", "test:test"]);
+    let original = f.lock();
+    let current = f.project.join(".skills.lock.toml");
+    let legacy = f.project.join("skills.lock.json");
+    assert!(!legacy.exists());
+    fs::remove_file(&current).unwrap();
+    fs::write(&legacy, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    assert!(f.run(&["status"]).contains("test\tclean"));
+    assert_eq!(f.lock(), original);
+    assert!(!legacy.exists());
+
+    fs::remove_dir_all(f.project.join(".agents/skills/test")).unwrap();
+    f.run(&["uninstall", "test"]);
+    assert!(!current.exists());
+    assert!(!legacy.exists());
 }
 
 #[test]
@@ -229,7 +263,7 @@ fn discovers_root_skill_and_never_overwrites_an_untracked_install() {
             .success()
     );
     assert_eq!(fs::read_to_string(&preexisting).unwrap(), "My own skill");
-    assert!(!f.project.join("skills.lock.json").exists());
+    assert!(!f.project.join(".skills.lock.toml").exists());
 }
 
 #[test]
@@ -247,13 +281,19 @@ fn disambiguates_duplicate_short_ids_without_guessing() {
     assert!(stderr.contains("ambiguous"));
     assert!(stderr.contains("test:./review"));
     assert!(stderr.contains("test:./skills/review"));
-    assert!(!f.project.join("skills.lock.json").exists());
+    assert!(!f.project.join(".skills.lock.toml").exists());
 
     f.run(&["install", "test:./review", "--as", "flat"]);
     f.run(&["install", "test:skills/review"]);
     let lock = f.lock();
-    assert_eq!(lock["skills"]["flat"]["source"]["path"], "review");
-    assert_eq!(lock["skills"]["review"]["source"]["path"], "skills/review");
+    assert_eq!(
+        lock["skills"]["flat"]["source"]["path"].as_str(),
+        Some("review")
+    );
+    assert_eq!(
+        lock["skills"]["review"]["source"]["path"].as_str(),
+        Some("skills/review")
+    );
 }
 
 #[test]

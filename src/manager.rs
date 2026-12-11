@@ -8,9 +8,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
+
+const LOCK_FILE: &str = ".skills.lock.toml";
+const LEGACY_LOCK_FILE: &str = "skills.lock.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Origin {
@@ -227,7 +231,7 @@ impl Manager {
         let mut installations = BTreeMap::new();
         for project in library.projects {
             let result = (|| -> Result<()> {
-                let lock = read_lock(&project)?;
+                let lock = read_lock(&project, project == self.project)?;
                 if lock.skills.is_empty() {
                     return Ok(());
                 }
@@ -349,7 +353,7 @@ impl Manager {
     }
 
     pub fn installed(&self) -> Result<Vec<Installed>> {
-        let lock = read_lock(&self.project)?;
+        let lock = read_lock(&self.project, true)?;
         let root = skills_dir(&self.project)?;
         let mut rows = Vec::new();
         for (name, pin) in lock.skills {
@@ -395,7 +399,7 @@ impl Manager {
     pub fn install(&self, skill: &Skill, name: Option<&str>) -> Result<String> {
         let name = name.unwrap_or_else(|| skill.pin.source.name());
         sources::validate_name(name).context("Choose a valid installation name with --as")?;
-        let lock = read_lock(&self.project)?;
+        let lock = read_lock(&self.project, true)?;
         ensure!(
             !lock.skills.contains_key(name),
             "'{name}' is already tracked; use update or choose another name with --as"
@@ -413,7 +417,7 @@ impl Manager {
 
     pub fn update(&self, name: &str, catalog: &Catalog) -> Result<bool> {
         sources::validate_name(name)?;
-        let lock = read_lock(&self.project)?;
+        let lock = read_lock(&self.project, true)?;
         let pin = lock
             .skills
             .get(name)
@@ -436,7 +440,7 @@ impl Manager {
 
     pub fn uninstall(&self, name: &str) -> Result<()> {
         sources::validate_name(name)?;
-        let mut lock = read_lock(&self.project)?;
+        let mut lock = read_lock(&self.project, true)?;
         let pin = lock
             .skills
             .remove(name)
@@ -519,7 +523,7 @@ impl Manager {
     }
 
     fn save_lock(&self, lock: &Lock) -> Result<()> {
-        sources::save_json(&self.project.join("skills.lock.json"), lock)
+        save_lock(&self.project.join(LOCK_FILE), lock)
     }
 }
 
@@ -558,12 +562,61 @@ fn skills_dir(project: &Path) -> Result<PathBuf> {
     Ok(skills)
 }
 
-fn read_lock(project: &Path) -> Result<Lock> {
-    let lock: Lock = sources::load_json(&project.join("skills.lock.json"))?;
-    for name in lock.skills.keys() {
-        sources::validate_name(name).context("Invalid installation name in skills.lock.json")?;
+fn read_lock(project: &Path, migrate: bool) -> Result<Lock> {
+    let path = project.join(LOCK_FILE);
+    let legacy = project.join(LEGACY_LOCK_FILE);
+    let old_exists = metadata(&legacy)?.is_some();
+    match fs::read_to_string(&path) {
+        Ok(contents) => {
+            ensure!(
+                !old_exists,
+                "Both {} and {} exist; resolve the duplicate lock files before proceeding",
+                path.display(),
+                legacy.display()
+            );
+            let lock =
+                toml::from_str(&contents).with_context(|| format!("Reading {}", path.display()))?;
+            validate_lock(&lock, &path)?;
+            Ok(lock)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if !old_exists {
+                return Ok(Lock::default());
+            }
+            let lock = sources::load_json(&legacy)?;
+            validate_lock(&lock, &legacy)?;
+            if migrate {
+                save_lock(&path, &lock)?;
+                remove_lock(&legacy)?;
+            }
+            Ok(lock)
+        }
+        Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
     }
-    Ok(lock)
+}
+
+fn validate_lock(lock: &Lock, path: &Path) -> Result<()> {
+    for name in lock.skills.keys() {
+        sources::validate_name(name)
+            .with_context(|| format!("Invalid installation name in {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn save_lock(path: &Path, lock: &Lock) -> Result<()> {
+    if lock.skills.is_empty() {
+        return remove_lock(path);
+    }
+    let contents = toml::to_string_pretty(lock)?;
+    sources::save_file(path, |file| Ok(file.write_all(contents.as_bytes())?))
+}
+
+fn remove_lock(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("Removing {}", path.display())),
+    }
 }
 
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {

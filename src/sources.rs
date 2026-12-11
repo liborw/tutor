@@ -234,11 +234,18 @@ pub fn load_json<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Result<
 
 pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     use io::Write;
+    save_file(path, |file| {
+        serde_json::to_writer_pretty(&mut *file, value)?;
+        writeln!(file)?;
+        Ok(())
+    })
+}
+
+pub fn save_file(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
     let parent = path.parent().unwrap();
     fs::create_dir_all(parent)?;
     let mut temp = NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temp, value)?;
-    writeln!(temp)?;
+    write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
     temp.persist(path)
         .with_context(|| format!("Writing {}", path.display()))?;
