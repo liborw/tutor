@@ -5,8 +5,9 @@ use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
+    symbols::border,
     text::{Line, Span},
-    widgets::{Block, List, ListItem, ListState, Paragraph, Tabs, Wrap},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap},
 };
 use std::{
     io::{IsTerminal, stdin, stdout},
@@ -467,8 +468,14 @@ impl App {
             format!("Installed ({})", self.installed.len()),
             format!("Repositories ({})", self.catalog.repos.len()),
         ])
+        .style(Style::new().fg(Color::White).bg(Color::Blue))
         .select(self.view as usize)
-        .highlight_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+        .highlight_style(
+            Style::new()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
         frame.render_widget(tabs, header);
         let input = match &self.input {
             Input::Browse => format!("/ Search: {}", safe(&self.query)),
@@ -483,7 +490,9 @@ impl App {
             Input::ConfirmUninstall(name) => format!("Uninstall [y/N]: {name}"),
         };
         frame.render_widget(Paragraph::new(input), prompt);
-        let list_block = Block::bordered().title(format!(" {} matches ", self.visible.len()));
+        let list_block = Block::new()
+            .borders(Borders::TOP | Borders::BOTTOM | Borders::LEFT)
+            .title(format!(" {} matches ", self.visible.len()));
         let marker_width = if self.state.selected().is_some() {
             Span::raw(SELECTION_MARKER).width()
         } else {
@@ -515,7 +524,13 @@ impl App {
             .highlight_symbol(SELECTION_MARKER)
             .highlight_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
         frame.render_stateful_widget(list, list_area, &mut self.state);
-        let block = Block::bordered().title(" Details · PgUp/PgDn ");
+        let block = Block::bordered()
+            .border_set(border::Set {
+                top_left: "┬",
+                bottom_left: "┴",
+                ..border::PLAIN
+            })
+            .title(" Details · PgUp/PgDn ");
         let content = block.inner(detail_area);
         let preview = Paragraph::new(self.preview()).wrap(Wrap { trim: false });
         if self.scroll > 0 {
@@ -546,7 +561,8 @@ impl App {
         frame.render_widget(
             Paragraph::new(format!(
                 "Tab switch · ↑↓ select · / search · {action} · s sync · r reload · q quit"
-            )),
+            ))
+            .style(Style::new().fg(Color::White).bg(Color::DarkGray)),
             keys,
         );
     }
