@@ -439,7 +439,10 @@ impl App {
                 self.filter();
             }
             KeyCode::Char('h') if self.view == View::Available && self.pending.is_none() => {
-                if let Some(i) = self.selected() {
+                if let Some(position) = self.state.selected()
+                    && let Some(i) = self.selected()
+                {
+                    let offset = self.state.offset();
                     let skill = &self.catalog.skills[i];
                     let hidden = !skill.hidden;
                     let result = self.manager.set_hidden(skill, hidden).map(|()| {
@@ -450,7 +453,13 @@ impl App {
                             format!("Unhidden {id}")
                         }
                     });
+                    let position = if result.is_ok() && hidden && !self.show_hidden {
+                        position.saturating_sub(1)
+                    } else {
+                        position
+                    };
                     self.report(result);
+                    self.restore_list_position(position, offset);
                 }
             }
             KeyCode::Char('i') if self.view == View::Available && self.pending.is_none() => {
@@ -487,6 +496,14 @@ impl App {
             _ => self.navigate(key.code),
         }
         true
+    }
+
+    fn restore_list_position(&mut self, position: usize, offset: usize) {
+        if let Some(last) = self.visible.len().checked_sub(1) {
+            let position = position.min(last);
+            self.state.select(Some(position));
+            *self.state.offset_mut() = offset.min(position);
+        }
     }
 
     fn navigate(&mut self, key: KeyCode) {
@@ -838,7 +855,7 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
 
-    fn test_manager(temp: &tempfile::TempDir) -> Result<Manager> {
+    fn test_manager(temp: &tempfile::TempDir, extra_skills: &[&str]) -> Result<Manager> {
         let repo = temp.path().join("source");
         let project = temp.path().join("project");
         let home = temp.path().join("home");
@@ -846,9 +863,14 @@ mod tests {
         std::fs::create_dir(&project)?;
         std::fs::create_dir(&home)?;
         std::fs::write(repo.join("SKILL.md"), "Example skill\n")?;
+        for name in extra_skills {
+            let directory = repo.join(name);
+            std::fs::create_dir(&directory)?;
+            std::fs::write(directory.join("SKILL.md"), "Example skill\n")?;
+        }
         for args in [
             &["init", "-b", "main"][..],
-            &["add", "SKILL.md"],
+            &["add", "."],
             &["commit", "-m", "Add skill"],
         ] {
             let output = std::process::Command::new("git")
@@ -879,7 +901,7 @@ mod tests {
     #[test]
     fn uppercase_i_installs_to_home_without_touching_the_project() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let mut app = App::new(test_manager(&temp)?)?;
+        let mut app = App::new(test_manager(&temp, &[])?)?;
         let home = temp.path().join("home");
         let project = temp.path().join("project");
         let key = KeyEvent::new(KeyCode::Char('I'), KeyModifiers::SHIFT);
@@ -902,7 +924,7 @@ mod tests {
     #[test]
     fn available_tab_uninstalls_only_the_confirmed_local_copy() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let manager = test_manager(&temp)?;
+        let manager = test_manager(&temp, &[])?;
         let project = temp.path().join("project");
         let catalog = manager.catalog()?;
         let skill = &catalog.skills[0];
@@ -961,6 +983,30 @@ mod tests {
         assert_eq!(app.message, "Uninstalled second");
         assert!(installs.join("first/SKILL.md").is_file());
         assert!(!installs.join("second").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn hiding_a_skill_selects_the_previous_visible_row() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut app = App::new(test_manager(&temp, &["first", "second", "third"])?)?;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.state.select(Some(3));
+        *app.state.offset_mut() = 1;
+        app.key(key(KeyCode::Char('h')));
+        assert_eq!(app.state.selected(), Some(2));
+        assert_eq!(app.state.offset(), 1);
+        assert_eq!(app.rows[app.selected().unwrap()].title, "example:second");
+
+        app.state.select(Some(0));
+        app.key(key(KeyCode::Char('h')));
+        assert_eq!(app.rows[app.selected().unwrap()].title, "example:first");
+
+        app.key(key(KeyCode::Char('H')));
+        app.state.select(Some(1));
+        app.key(key(KeyCode::Char('h')));
+        assert_eq!(app.state.selected(), Some(1));
+        assert!(app.rows[app.selected().unwrap()].hidden);
         Ok(())
     }
 
