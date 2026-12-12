@@ -64,6 +64,7 @@ struct Row {
     index: String,
     hidden: bool,
     installed_here: bool,
+    installed_globally: bool,
 }
 
 struct App {
@@ -245,6 +246,7 @@ impl App {
     }
 
     fn rebuild(&mut self) {
+        let home = self.manager.global_home();
         self.rows = match self.view {
             View::Available => self
                 .catalog
@@ -263,6 +265,9 @@ impl App {
                         index,
                         hidden: skill.hidden,
                         installed_here,
+                        installed_globally: home
+                            .as_ref()
+                            .is_some_and(|home| skill.installations.contains_key(home)),
                     }
                 })
                 .collect(),
@@ -287,6 +292,7 @@ impl App {
                         index,
                         hidden: false,
                         installed_here: false,
+                        installed_globally: false,
                     }
                 })
                 .collect(),
@@ -299,6 +305,7 @@ impl App {
                     index: searchable(&[&repo.name, &repo.url]),
                     hidden: false,
                     installed_here: false,
+                    installed_globally: false,
                 })
                 .collect(),
         };
@@ -658,6 +665,7 @@ impl App {
                     ListItem::new(available_row(
                         title,
                         self.rows[i].installed_here,
+                        self.rows[i].installed_globally,
                         count,
                         row_width,
                     ))
@@ -889,8 +897,19 @@ fn visible_rows(rows: &[Row], query: &str, show_hidden: bool) -> Vec<usize> {
     visible
 }
 
-fn available_row(title: &str, installed_here: bool, count: usize, width: usize) -> Line<'_> {
-    let marker = Span::raw(if installed_here { "✓ " } else { "  " });
+fn available_row(
+    title: &str,
+    installed_here: bool,
+    installed_globally: bool,
+    count: usize,
+    width: usize,
+) -> Line<'_> {
+    let marker = Span::raw(match (installed_here, installed_globally) {
+        (true, true) => "✓◎ ",
+        (true, false) => "✓  ",
+        (false, true) => " ◎ ",
+        (false, false) => "   ",
+    });
     let title = Span::raw(title);
     let badge = Span::raw(format!("↓ {count}"));
     let content_width = width.saturating_sub(marker.width());
@@ -1028,11 +1047,15 @@ mod tests {
         assert!(!project.join(".agents").exists());
         assert!(!project.join(".skills.lock.toml").exists());
         assert!(!app.rows[0].installed_here);
+        assert!(app.rows[0].installed_globally);
 
         std::fs::write(&installed, "Local edit\n")?;
         app.key(key);
         assert!(app.message.contains("already tracked"));
         assert_eq!(std::fs::read_to_string(&installed)?, "Local edit\n");
+        std::fs::remove_file(installed)?;
+        app.reload()?;
+        assert!(!app.rows[0].installed_globally);
         Ok(())
     }
 
@@ -1132,6 +1155,7 @@ mod tests {
             index: index.into(),
             hidden,
             installed_here,
+            installed_globally: false,
         };
         let rows = [
             row("match one", false, false),
@@ -1151,8 +1175,8 @@ mod tests {
         let mut state = ListState::default().with_selected(Some(0));
         terminal.draw(|frame| {
             let list = List::new([
-                available_row("repo:a", true, 1, 12),
-                available_row("repo:界界界", false, 12, 12),
+                available_row("repo:a", true, true, 1, 12),
+                available_row("repo:界界界", false, false, 12, 12),
             ])
             .block(Block::bordered())
             .highlight_symbol(SELECTION_MARKER);
@@ -1162,8 +1186,10 @@ mod tests {
         assert_eq!(buffer[(1, 1)].symbol(), "›");
         assert_eq!(buffer[(3, 1)].symbol(), "✓");
         assert_eq!(buffer[(3, 2)].symbol(), " ");
-        assert_eq!(buffer[(5, 1)].symbol(), "r");
-        assert_eq!(buffer[(5, 2)].symbol(), "r");
+        assert_eq!(buffer[(4, 1)].symbol(), "◎");
+        assert_eq!(buffer[(4, 2)].symbol(), " ");
+        assert_eq!(buffer[(6, 1)].symbol(), "r");
+        assert_eq!(buffer[(6, 2)].symbol(), "r");
         assert_eq!(buffer[(12, 1)].symbol(), "↓");
         assert_eq!(buffer[(14, 1)].symbol(), "1");
         assert_eq!(buffer[(11, 2)].symbol(), "↓");
@@ -1175,8 +1201,8 @@ mod tests {
     #[test]
     fn a_badge_that_cannot_fit_does_not_replace_the_title() {
         assert_eq!(
-            available_row("repo:a", true, 12, 3),
-            Line::from(vec![Span::raw("✓ "), Span::raw("repo:a")])
+            available_row("repo:a", true, false, 12, 4),
+            Line::from(vec![Span::raw("✓  "), Span::raw("repo:a")])
         );
     }
 }

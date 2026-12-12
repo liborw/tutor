@@ -241,6 +241,7 @@ impl Manager {
         };
         let mut library = Library::load(&self.data)?;
         let newly_seen = library.projects.insert(self.project.clone());
+        library.projects.extend(self.global_home());
         let mut installations = BTreeMap::new();
         for project in library.projects {
             let result = (|| -> Result<()> {
@@ -356,6 +357,11 @@ impl Manager {
                     .map(|error| format!("{error:#}"))
             })
             .collect())
+    }
+
+    pub fn global_home(&self) -> Option<PathBuf> {
+        let home = self.home.as_ref().filter(|home| home.is_absolute())?;
+        home.canonicalize().ok()
     }
 
     pub fn installation_paths_here<'a>(&self, skill: &'a Skill) -> &'a [PathBuf] {
