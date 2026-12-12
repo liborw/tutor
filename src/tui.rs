@@ -1,6 +1,10 @@
 use crate::manager::{Catalog, Installed, Manager, RepoAddition, matches, searchable, skill_ids};
-use anyhow::{Result, ensure};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use anyhow::{Context, Result, ensure};
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{EnterAlternateScreen, enable_raw_mode},
+};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Rect},
@@ -10,7 +14,10 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
 };
 use std::{
+    env,
     io::{IsTerminal, stdin, stdout},
+    path::{Path, PathBuf},
+    process::Command,
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -133,11 +140,68 @@ impl App {
             }
             if let Event::Key(key) = event::read()?
                 && key.kind != KeyEventKind::Release
-                && !self.key(key)
             {
-                return Ok(());
+                if key.code == KeyCode::Enter && matches!(self.input, Input::Browse) {
+                    if key.kind == KeyEventKind::Press && self.pending.is_none() {
+                        self.open_editor(terminal)?;
+                    }
+                } else if !self.key(key) {
+                    return Ok(());
+                }
             }
         }
+    }
+
+    fn editor_path(&self) -> Result<Option<PathBuf>> {
+        let Some(i) = self.selected() else {
+            return Ok(None);
+        };
+        match self.view {
+            View::Available => self.catalog.skills[i].manifest().map(Some),
+            View::Installed => self.installed[i].manifest().map(Some),
+            View::Repositories => Ok(None),
+        }
+    }
+
+    fn open_editor(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let command = self.editor_path().and_then(|path| {
+            let Some(path) = path else { return Ok(None) };
+            let editor = ["VISUAL", "EDITOR"]
+                .into_iter()
+                .filter_map(|key| env::var(key).ok())
+                .find(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "vi" }.into());
+            editor_command(&editor, &path).map(Some)
+        });
+        let mut command = match command {
+            Ok(Some(command)) => command,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                self.message = format!("{error:#}");
+                return Ok(());
+            }
+        };
+        let position = self.state.selected().unwrap();
+        let offset = self.state.offset();
+        ratatui::try_restore()?;
+        let result = command
+            .status()
+            .with_context(|| {
+                format!(
+                    "Launching editor '{}'",
+                    command.get_program().to_string_lossy()
+                )
+            })
+            .and_then(|status| {
+                ensure!(status.success(), "Editor exited with {status}");
+                Ok("Returned from editor".into())
+            });
+        enable_raw_mode()?;
+        execute!(stdout(), EnterAlternateScreen)?;
+        terminal.clear()?;
+        self.report(result);
+        self.restore_list_position(position, offset);
+        Ok(())
     }
 
     fn reload(&mut self) -> Result<()> {
@@ -644,12 +708,12 @@ impl App {
         frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: true }), message);
         let action = match self.view {
             View::Available if self.show_hidden => {
-                "i install · I global install · d uninstall · h hide/unhide · H exclude hidden"
+                "Enter edit · i install · I global install · d uninstall · h hide/unhide · H exclude hidden"
             }
             View::Available => {
-                "i install · I global install · d uninstall · h hide · H show hidden"
+                "Enter edit · i install · I global install · d uninstall · h hide · H show hidden"
             }
-            View::Installed => "u update · d uninstall",
+            View::Installed => "Enter edit · u update · d uninstall",
             View::Repositories => "a add · d remove",
         };
         frame.render_widget(
@@ -798,6 +862,20 @@ impl App {
     }
 }
 
+fn editor_command(editor: &str, path: &Path) -> Result<Command> {
+    let mut command = if Path::new(editor).is_file() {
+        Command::new(editor)
+    } else {
+        let parts = shell_words::split(editor).context("Invalid editor command")?;
+        let (program, args) = parts.split_first().context("No editor configured")?;
+        let mut command = Command::new(program);
+        command.args(args);
+        command
+    };
+    command.arg(path);
+    Ok(command)
+}
+
 fn visible_rows(rows: &[Row], query: &str, show_hidden: bool) -> Vec<usize> {
     let query = query.to_lowercase();
     let mut visible: Vec<_> = rows
@@ -896,6 +974,43 @@ mod tests {
         let manager = Manager::new(project, temp.path().join("data"), Some(home))?;
         manager.add_repo("example", repo.to_str().unwrap())?;
         Ok(manager)
+    }
+
+    #[test]
+    fn editor_uses_the_manifest_from_the_selected_tab() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let manager = test_manager(&temp, &[])?;
+        let catalog = manager.catalog()?;
+        manager.install(&catalog.skills[0], Some("custom"))?;
+        let mut app = App::new(manager)?;
+        let cached = app.editor_path()?.unwrap();
+        assert!(cached.starts_with(temp.path().join("data/repos").canonicalize()?));
+        assert_eq!(cached.file_name().unwrap(), "SKILL.md");
+
+        app.switch(View::Installed);
+        let installed = temp
+            .path()
+            .canonicalize()?
+            .join("project/.agents/skills/custom/SKILL.md");
+        assert_eq!(app.editor_path()?, Some(installed.clone()));
+        std::fs::remove_file(installed)?;
+        assert!(app.editor_path().is_err());
+
+        app.switch(View::Repositories);
+        assert_eq!(app.editor_path()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn editor_command_preserves_quoted_arguments_and_skill_path() -> Result<()> {
+        let path = Path::new("a skill/SKILL.md");
+        let command = editor_command("code --wait --flag 'two words'", path)?;
+        assert_eq!(command.get_program(), "code");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--wait", "--flag", "two words", "a skill/SKILL.md"]
+        );
+        Ok(())
     }
 
     #[test]

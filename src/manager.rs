@@ -67,6 +67,12 @@ pub struct Skill {
     directory: PathBuf,
 }
 
+impl Skill {
+    pub fn manifest(&self) -> Result<PathBuf> {
+        skill_manifest(&self.directory)
+    }
+}
+
 pub fn skill_ids<'a>(skills: impl IntoIterator<Item = &'a Skill>) -> Vec<String> {
     let mut by_id = BTreeMap::<_, Vec<_>>::new();
     for skill in skills {
@@ -150,9 +156,14 @@ pub struct Installed {
     pub pin: Option<Pin>,
     pub local: Local,
     pub text: String,
+    directory: PathBuf,
 }
 
 impl Installed {
+    pub fn manifest(&self) -> Result<PathBuf> {
+        skill_manifest(&self.directory)
+    }
+
     pub fn status(&self, catalog: &Catalog) -> String {
         let local = self.local.label();
         let Some(pin) = &self.pin else {
@@ -371,6 +382,7 @@ impl Manager {
                 pin: Some(pin),
                 local,
                 text,
+                directory,
             });
         }
         match fs::read_dir(root) {
@@ -387,6 +399,7 @@ impl Manager {
                             pin: None,
                             local: Local::Untracked,
                             text,
+                            directory: entry.path(),
                         });
                     }
                 }
@@ -559,6 +572,17 @@ fn record_installations(
         }
     }
     Ok(())
+}
+
+fn skill_manifest(directory: &Path) -> Result<PathBuf> {
+    let path = directory.join("SKILL.md");
+    ensure!(
+        metadata(directory)?.is_some_and(|entry| entry.is_dir())
+            && metadata(&path)?.is_some_and(|entry| entry.is_file()),
+        "No regular skill file at {}",
+        path.display()
+    );
+    Ok(path)
 }
 
 fn skills_dir(project: &Path) -> Result<PathBuf> {

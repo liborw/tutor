@@ -30,6 +30,7 @@ The repository cache is shared across projects. Installed skills are separate co
 | `Tab` / `Shift+Tab` | Switch between Available, Installed, and Repositories |
 | `↑` / `↓`, `PgUp` / `PgDn` | Select a row; scroll its preview |
 | `/` | Search as you type; `Enter` keeps the filter, `Esc` clears it |
+| `Enter` (Available or Installed) | Open the selected `SKILL.md` in your editor |
 | `i` / `I` (Available) | Install into the current project / install globally into `~/.agents/skills/` |
 | `u` (Installed) | Update the selected installed skill |
 | `h` / `H` (Available) | Hide or unhide the selected skill / toggle whether hidden skills are shown |
@@ -38,6 +39,8 @@ The repository cache is shared across projects. Installed skills are separate co
 | `s` | Sync all registered repository caches in the background |
 | `r` | Reload local files and the existing cache without fetching |
 | `q` | Quit |
+
+Tutor uses `VISUAL`, then `EDITOR`, then `vi` (`notepad` on Windows). The Installed tab opens the project's copy. The Available tab opens the cached repository copy; syncing the repository can discard edits made there.
 
 Uninstalling a skill or unregistering a repository opens a confirmation dialog with `[no]` selected by default.
 
